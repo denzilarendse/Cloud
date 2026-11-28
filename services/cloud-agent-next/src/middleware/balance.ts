@@ -1,11 +1,10 @@
 import { createMiddleware } from 'hono/factory';
 import type { Context, Next } from 'hono';
-import { timingSafeEqual } from '@kilocode/encryption';
+import { bindingCallerAcceptance } from '@kilocode/worker-utils/service-binding-caller';
 import {
-  INTERNAL_CALLER_HEADER,
-  callerLabel,
-  observeInternalAuth,
-} from '@kilocode/worker-utils/internal-auth-observation';
+  internalCallerAdmission,
+  observeInternalCallerAdmission,
+} from '../internal-caller-auth.js';
 import type { HonoContext } from '../hono-context.js';
 import type { ValidatedSessionAccess } from '../types.js';
 import { logger } from '../logger.js';
@@ -20,7 +19,6 @@ import {
   type BalanceOnlyResult,
 } from '../balance-validation.js';
 import { projectSessionAccessHttpError, requireCurrentSessionAccess } from '../session-access.js';
-import { readCloudAgentNextSecret } from '../secrets.js';
 import { requestContext } from '../request-context.js';
 import { getWorkspaceStub } from '../control-plane/workspace/workspace-stub.js';
 import { withDORetry } from '../utils/do-retry.js';
@@ -30,7 +28,38 @@ import {
 } from '../cloud-agent-authority.js';
 
 const SKIP_BALANCE_CHECK_HEADER = 'x-skip-balance-check';
-const INTERNAL_API_KEY_HEADER = 'x-internal-api-key';
+const INTERNAL_API_PROCEDURES = new Set(['prepareSession', 'updateSession', 'cleanupSession']);
+
+export const internalCallerMiddleware = createMiddleware<HonoContext>(async (c, next) => {
+  if (bindingCallerAcceptance(c.env.INTERNAL_API_CALLER_ACCEPT) === 'legacy-only') {
+    return next();
+  }
+  const url = new URL(c.req.url);
+  const procedures = extractProcedureNames(url.pathname, url.searchParams.get('batch') === '1');
+  if (procedures === null) return buildTrpcErrorResponse(400, 'Invalid request path');
+
+  const internalProcedure = procedures.find(procedure => INTERNAL_API_PROCEDURES.has(procedure));
+  const bypassProcedure =
+    c.req.header(SKIP_BALANCE_CHECK_HEADER) === 'true'
+      ? procedures.find(procedure => BALANCE_REQUIRED_MUTATIONS.has(procedure))
+      : undefined;
+  if (internalProcedure === undefined && bypassProcedure === undefined) return next();
+
+  const admission = await internalCallerAdmission(c.env, c.req.raw, requestContext(c));
+  if (admission.kind === 'legacy' || admission.kind === 'binding') {
+    c.set('internalCaller', admission);
+    return next();
+  }
+  if (bypassProcedure !== undefined) {
+    logger
+      .withFields({ procedure: bypassProcedure })
+      .warn('Rejected client-supplied balance bypass header');
+    return buildTrpcErrorResponse(400, 'Balance bypass is not supported', bypassProcedure);
+  }
+  return admission.kind === 'misconfigured'
+    ? buildTrpcErrorResponse(500, 'Internal API secret not configured', internalProcedure)
+    : buildTrpcErrorResponse(401, 'Invalid or missing internal API key', internalProcedure);
+});
 
 const SESSION_SCOPED_MUTATIONS = new Set([
   'sendMessageV2',
@@ -52,25 +81,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-async function hasValidInternalApiKey(c: Context<HonoContext>): Promise<boolean> {
-  const provided = c.req.header(INTERNAL_API_KEY_HEADER);
-  const expected = await readCloudAgentNextSecret(
-    c.env,
-    'INTERNAL_API_SECRET',
-    requestContext(c)
-  ).catch(() => undefined);
-  if (!provided || !expected || !timingSafeEqual(provided, expected)) return false;
-  // Design section 9.4, item 9: the bypass is a shared-secret acceptance on a procedure that the
-  // internal tRPC guard does not cover.
-  observeInternalAuth(
-    'cloud-agent-next',
-    'balance_bypass',
-    'legacy_shared_secret',
-    callerLabel(c.req.header(INTERNAL_CALLER_HEADER) ?? null)
-  );
-  return true;
-}
-
 /**
  * Middleware that validates user balance for mutations that require it.
  * Must run after authMiddleware since it relies on userId/authToken being set.
@@ -79,9 +89,8 @@ async function hasValidInternalApiKey(c: Context<HonoContext>): Promise<boolean>
  * several procedures with different organization or personal scopes, and each
  * input must be checked against the scope it will actually use.
  *
- * The client-supplied skip header is honored only for authenticated internal
- * callers presenting the internal API secret. Public requests carrying it are
- * rejected instead of being allowed to select a cheaper balance scope.
+ * The client-supplied skip header is honored only for authenticated internal callers. Public
+ * requests carrying it are rejected instead of selecting a cheaper balance scope.
  */
 export const balanceMiddleware = createMiddleware<HonoContext>(
   async (c: Context<HonoContext>, next: Next) => {
@@ -123,12 +132,16 @@ export const balanceMiddleware = createMiddleware<HonoContext>(
     const skipBalanceCheck = c.req.header(SKIP_BALANCE_CHECK_HEADER) === 'true';
 
     if (skipBalanceCheck) {
-      if (!(await hasValidInternalApiKey(c))) {
+      const admission =
+        c.get('internalCaller') ??
+        (await internalCallerAdmission(c.env, c.req.raw, requestContext(c)));
+      if (admission.kind !== 'legacy' && admission.kind !== 'binding') {
         logger
           .withFields({ procedure: procedureLabel })
           .warn('Rejected client-supplied balance bypass header');
         return buildTrpcErrorResponse(400, 'Balance bypass is not supported', procedureLabel);
       }
+      observeInternalCallerAdmission('balance_bypass', admission);
 
       logger
         .withFields({ procedure: procedureLabel })

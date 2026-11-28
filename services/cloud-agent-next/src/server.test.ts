@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import jwt from 'jsonwebtoken';
 import { TRPCError } from '@trpc/server';
 import type { Env } from './types.js';
+import { authMiddleware } from './middleware/auth.js';
+import type * as BalanceMiddlewareModule from './middleware/balance.js';
 import {
   mintControlLogUploadGrant,
   mintSandboxTransferGrant,
@@ -109,7 +111,8 @@ vi.mock('./middleware/auth.js', () => ({
   authMiddleware: vi.fn(),
 }));
 
-vi.mock('./middleware/balance.js', () => ({
+vi.mock('./middleware/balance.js', async importOriginal => ({
+  ...(await importOriginal<typeof BalanceMiddlewareModule>()),
   balanceMiddleware: vi.fn(),
 }));
 
@@ -2576,6 +2579,37 @@ describe('server /internal/streams/close', () => {
   });
 });
 
+describe('early tRPC internal caller admission', () => {
+  it.each([
+    { path: 'prepareSession', bypass: false, status: 401 },
+    { path: 'updat%65Session', bypass: false, status: 401 },
+    { path: 'cleanupSession', bypass: false, status: 401 },
+    { path: 'start', bypass: true, status: 400 },
+  ])('refuses $path before JWT or body work', async ({ path, bypass, status }) => {
+    vi.mocked(authMiddleware).mockClear();
+    const request = new Request(`https://worker.test/trpc/${path}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${signKiloToken()}`,
+        'content-type': 'application/json',
+        ...(bypass ? { 'x-skip-balance-check': 'true' } : {}),
+      },
+      body: 'not JSON',
+    });
+    const clone = vi.spyOn(request, 'clone');
+    const response = await worker.fetch(
+      request,
+      { ...createEnv(), INTERNAL_API_CALLER_ACCEPT: 'binding-only' } as unknown as Env,
+      { props: { caller: 'web' } } as ExecutionContext
+    );
+
+    expect(response.status).toBe(status);
+    expect(authMiddleware).not.toHaveBeenCalled();
+    expect(clone).not.toHaveBeenCalled();
+    expect(request.bodyUsed).toBe(false);
+  });
+});
+
 describe('server /internal/widgets/approval-key', () => {
   const cloudAgentSessionId = 'workspace_aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
   const kiloSessionId = 'ses_0123456789abcdefghijklmnop';
@@ -2616,6 +2650,21 @@ describe('server /internal/widgets/approval-key', () => {
     expect(response.status).toBe(401);
     expect(requireCurrentSessionAccessMock).not.toHaveBeenCalled();
     expect(getPendingInteractions).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { props: { caller: 'kilo-code-review-worker' }, status: 200 },
+    { props: { caller: 'web' }, status: 401 },
+    { props: {}, status: 401 },
+  ])('checks binding caller props on the internal Hono routes: %j', async ({ props, status }) => {
+    const { env, getPendingInteractions } = envWithPending([{ id: 'per_widget_1' }]);
+    const response = await worker.fetch(
+      approvalKeyRequest(body, null),
+      { ...env, INTERNAL_API_CALLER_ACCEPT: 'legacy-and-binding' } as unknown as Env,
+      { props } as ExecutionContext
+    );
+    expect(response.status).toBe(status);
+    expect(getPendingInteractions).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
   });
 
   it.each([

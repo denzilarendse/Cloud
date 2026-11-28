@@ -30,6 +30,7 @@ import type {
 import type { SecretBinding } from './auth.js';
 import type { MintBinding } from '@kilocode/service-token-client';
 import type { BundleBinding, SecretsExecutionContext } from '@kilocode/secrets-client';
+import type { InternalCallerAdmission } from './internal-caller-auth.js';
 import * as z from 'zod';
 import { Limits } from './schema.js';
 import { SESSION_ID_RE } from './shared/protocol.js';
@@ -546,6 +547,8 @@ export type Env = {
   /** Service binding for the session ingest worker */
   SESSION_INGEST: SessionIngestBinding;
   SESSION_SYNC?: Fetcher;
+  WEBHOOK_AGENT_INGEST?: Fetcher;
+  SECURITY_AUTO_ANALYSIS?: Fetcher;
   CONTAINER_USAGE_METER: ContainerUsageRpcMethods & ContainerBillingStatusRpcMethods;
   /** Outbound internal-auth secret; read through readCloudAgentNextStoreSecret (secrets.ts). */
   INTERNAL_API_SECRET_PROD: SecretsStoreSecret;
@@ -618,6 +621,7 @@ export type Env = {
    * readCloudAgentNextSecret (secrets.ts). Distinct from the outbound store copy above.
    */
   INTERNAL_API_SECRET?: string;
+  INTERNAL_API_CALLER_ACCEPT?: string;
   /** Worker base URL for building WebSocket ingest endpoint */
   WORKER_URL?: string;
   /** Sandbox control transport; local dev uses RPC for streaming backup restores */
@@ -693,6 +697,7 @@ export type TRPCContext = {
    * (see secrets.ts). Absent only where a test calls the router outside a Worker invocation.
    */
   executionCtx?: SecretsExecutionContext;
+  internalCaller?: InternalCallerAdmission;
   userId: string;
   request: Request;
   authToken: string;
