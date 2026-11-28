@@ -2,10 +2,10 @@ import 'server-only';
 
 import { OAuth2Client } from 'google-auth-library';
 import {
-  GOOGLE_WORKSPACE_OAUTH_CLIENT_SECRET,
   GOOGLE_WORKSPACE_OAUTH_CLIENT_ID,
   GOOGLE_WORKSPACE_OAUTH_REDIRECT_URI,
 } from '@kilocode/web-shared/lib/config.server';
+import { readServerSecret } from '@kilocode/web-shared/lib/server-secret';
 import { APP_URL } from '@kilocode/web-shared/lib/constants';
 import type { GoogleCapability } from '@/lib/integrations/google/capabilities';
 import {
@@ -54,8 +54,17 @@ export function resolveGoogleOAuthRedirectURI(): string {
   return GOOGLE_WORKSPACE_OAUTH_REDIRECT_URI;
 }
 
-function createGoogleOAuthClient(): OAuth2Client {
-  if (!GOOGLE_WORKSPACE_OAUTH_CLIENT_ID || !GOOGLE_WORKSPACE_OAUTH_CLIENT_SECRET) {
+/**
+ * The OAuth client for one request, built only when both the client id and the client secret are
+ * configured, as before: the connect route then answers its own `oauth_init_failed` instead of
+ * sending the user to consent that the callback could not complete. The secret is read per request.
+ */
+async function createGoogleOAuthClient(): Promise<OAuth2Client> {
+  if (!GOOGLE_WORKSPACE_OAUTH_CLIENT_ID) {
+    throw new Error('Google Workspace OAuth credentials are not configured');
+  }
+  const clientSecret = await readServerSecret('GOOGLE_WORKSPACE_OAUTH_CLIENT_SECRET');
+  if (!clientSecret) {
     throw new Error('Google Workspace OAuth credentials are not configured');
   }
 
@@ -63,16 +72,16 @@ function createGoogleOAuthClient(): OAuth2Client {
 
   return new OAuth2Client({
     clientId: GOOGLE_WORKSPACE_OAUTH_CLIENT_ID,
-    clientSecret: GOOGLE_WORKSPACE_OAUTH_CLIENT_SECRET,
+    clientSecret,
     redirectUri,
   });
 }
 
-export function buildGoogleOAuthUrl(
+export async function buildGoogleOAuthUrl(
   state: string,
   capabilities: readonly GoogleCapability[]
-): string {
-  const oauthClient = createGoogleOAuthClient();
+): Promise<string> {
+  const oauthClient = await createGoogleOAuthClient();
   const scopes = resolveGoogleScopesForCapabilities(capabilities);
 
   return oauthClient.generateAuthUrl({
@@ -103,7 +112,7 @@ export async function exchangeGoogleOAuthCode(
   code: string,
   requestedCapabilities: readonly GoogleCapability[]
 ): Promise<GoogleOAuthExchangeResult> {
-  const oauthClient = createGoogleOAuthClient();
+  const oauthClient = await createGoogleOAuthClient();
   const tokenResponse = await oauthClient.getToken({ code });
   const tokens = tokenResponse.tokens;
 

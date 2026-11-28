@@ -1,4 +1,4 @@
-import { GetObjectCommand, NoSuchKey, PutObjectCommand, type S3Client } from '@aws-sdk/client-s3';
+import { GetObjectCommand, NoSuchKey, PutObjectCommand } from '@aws-sdk/client-s3';
 import { z } from 'zod';
 import type { ApiRequestLog2 } from '@kilocode/db/schema';
 import {
@@ -6,7 +6,8 @@ import {
   EnkryptScanPartSchema,
 } from '@kilocode/web-shared/lib/ai-gateway/enkrypt-guardrail/report';
 import { getEnvVariable } from '@kilocode/web-shared/lib/dotenvx';
-import { createR2Client } from '@kilocode/web-shared/lib/r2/create-client';
+import { createR2ClientReader } from '@kilocode/web-shared/lib/r2/create-client-reader';
+import { readServerSecret } from '@kilocode/web-shared/lib/server-secret';
 
 const enkryptRequestLogSchema = z.object({
   guardrail: z.enum(['input', 'output']),
@@ -46,31 +47,31 @@ export function apiRequestLogBlobKey({
   return `${date}/${id}.json`;
 }
 
-type ApiRequestLogStorage = { client: S3Client; bucket: string };
+let storageBucket: string | undefined;
 
-let storage: ApiRequestLogStorage | undefined;
-
-function requireEnvVariable(name: string): string {
-  const value = getEnvVariable(name);
-  if (!value) {
-    throw new Error(`${name} environment variable is required`);
+async function apiRequestLogCredentials() {
+  const [accessKeyId, secretAccessKey] = await Promise.all([
+    readServerSecret('R2_API_REQUEST_LOG_ACCESS_KEY_ID'),
+    readServerSecret('R2_API_REQUEST_LOG_SECRET_ACCESS_KEY'),
+  ]);
+  if (!accessKeyId) {
+    throw new Error('R2_API_REQUEST_LOG_ACCESS_KEY_ID is required');
   }
-  return value;
+  if (!secretAccessKey) {
+    throw new Error('R2_API_REQUEST_LOG_SECRET_ACCESS_KEY is required');
+  }
+  return { accessKeyId, secretAccessKey };
 }
 
-/**
- * Resolved on first use rather than at import, so missing configuration only
- * affects request logging instead of every module importing the gateway.
- */
-function getStorage(): ApiRequestLogStorage {
-  storage ??= {
-    bucket: requireEnvVariable('R2_API_REQUEST_LOG_BUCKET_NAME'),
-    client: createR2Client({
-      accessKeyId: requireEnvVariable('R2_API_REQUEST_LOG_ACCESS_KEY_ID'),
-      secretAccessKey: requireEnvVariable('R2_API_REQUEST_LOG_SECRET_ACCESS_KEY'),
-    }),
-  };
-  return storage;
+const getRequestLogClient = createR2ClientReader(apiRequestLogCredentials);
+
+function getStorageBucket(): string {
+  if (!storageBucket) {
+    const bucket = getEnvVariable('R2_API_REQUEST_LOG_BUCKET_NAME');
+    if (!bucket) throw new Error('R2_API_REQUEST_LOG_BUCKET_NAME environment variable is required');
+    storageBucket = bucket;
+  }
+  return storageBucket;
 }
 
 /** Returns the upload error, or null when the blob was stored. */
@@ -79,7 +80,8 @@ export async function uploadApiRequestLogBlob(
   { request, response, error, enkrypt }: Omit<ApiRequestLogBlob, 'version'>
 ): Promise<string | null> {
   try {
-    const { client, bucket } = getStorage();
+    const bucket = getStorageBucket();
+    const client = await getRequestLogClient();
     const body = {
       version: 2,
       request,
@@ -104,7 +106,8 @@ export async function uploadApiRequestLogBlob(
 /** Returns null when the object does not exist. */
 export async function getApiRequestLogBlob(key: string): Promise<string | null> {
   try {
-    const { client, bucket } = getStorage();
+    const bucket = getStorageBucket();
+    const client = await getRequestLogClient();
     const result = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
     return (await result.Body?.transformToString('utf-8')) ?? null;
   } catch (error) {

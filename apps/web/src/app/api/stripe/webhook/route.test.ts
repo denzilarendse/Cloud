@@ -1,21 +1,17 @@
 import Stripe from 'stripe';
 import { headers } from 'next/headers';
 import { captureException } from '@sentry/nextjs';
-import { client } from '@kilocode/web-shared/lib/stripe-client';
-import { getEnvVariable } from '@kilocode/web-shared/lib/dotenvx';
+import { installServerSecretRead } from '@kilocode/web-shared/lib/server-secret';
 import { processStripePaymentEventHook } from '@/lib/stripe';
 import { POST } from './route';
 
 jest.mock('next/headers', () => ({ headers: jest.fn() }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/stripe', () => ({ processStripePaymentEventHook: jest.fn() }));
-jest.mock('@kilocode/web-shared/lib/dotenvx', () => ({
-  getEnvVariable: jest.fn((key: string) =>
-    key === 'STRIPE_WEBHOOK_SECRET' ? 'whsec_local_fixture' : 'local_fixture'
-  ),
-}));
 
 const secret = 'whsec_local_fixture';
+/** What the suite-local reader answers for `STRIPE_WEBHOOK_SECRET`; '' only in the missing case. */
+let configuredWebhookSecret = secret;
 const body = JSON.stringify({
   id: 'evt_local_fixture',
   object: 'event',
@@ -25,7 +21,7 @@ const body = JSON.stringify({
 
 function signatureError(): Stripe.errors.StripeSignatureVerificationError {
   try {
-    client.webhooks.constructEvent(body, 'fixture', secret);
+    Stripe.webhooks.constructEvent(body, 'fixture', secret);
   } catch (error) {
     if (error instanceof Stripe.errors.StripeSignatureVerificationError) {
       return error;
@@ -37,7 +33,7 @@ function signatureError(): Stripe.errors.StripeSignatureVerificationError {
 
 async function deliver(
   payload = body,
-  signature: string | null = client.webhooks.generateTestHeaderString({ payload, secret })
+  signature: string | null = Stripe.webhooks.generateTestHeaderString({ payload, secret })
 ) {
   jest
     .mocked(headers)
@@ -55,14 +51,17 @@ describe('Stripe webhook responses', () => {
     now += 60_000;
     jest.spyOn(Date, 'now').mockImplementation(() => now);
     jest.mocked(processStripePaymentEventHook).mockResolvedValue(undefined);
-    jest
-      .mocked(getEnvVariable)
-      .mockImplementation((key: string) =>
-        key === 'STRIPE_WEBHOOK_SECRET' ? secret : 'local_fixture'
-      );
+    // The route reads its signing secret through the shared reader, which the Jest worker setup has
+    // already loaded, so a module mock cannot reach it: install the read for this suite instead.
+    configuredWebhookSecret = secret;
+    installServerSecretRead(async name => {
+      if (name !== 'STRIPE_WEBHOOK_SECRET') throw new Error(`unexpected secret read: ${name}`);
+      return configuredWebhookSecret;
+    });
   });
 
   afterEach(() => {
+    globalThis.__kilocodeServerSecretRead = undefined;
     jest.restoreAllMocks();
   });
 
@@ -77,9 +76,9 @@ describe('Stripe webhook responses', () => {
   test.each([
     () => 'fixture',
     () =>
-      client.webhooks.generateTestHeaderString({ payload: body, secret: 'whsec_other_fixture' }),
+      Stripe.webhooks.generateTestHeaderString({ payload: body, secret: 'whsec_other_fixture' }),
     () =>
-      client.webhooks.generateTestHeaderString({
+      Stripe.webhooks.generateTestHeaderString({
         payload: body,
         secret,
         timestamp: Math.floor(Date.now() / 1000) - 3600,
@@ -100,7 +99,7 @@ describe('Stripe webhook responses', () => {
     await deliver(body, 'fixture');
     await deliver(
       body,
-      client.webhooks.generateTestHeaderString({ payload: body, secret: 'whsec_other_fixture' })
+      Stripe.webhooks.generateTestHeaderString({ payload: body, secret: 'whsec_other_fixture' })
     );
 
     expect(captureException).toHaveBeenCalledTimes(1);
@@ -108,7 +107,7 @@ describe('Stripe webhook responses', () => {
     now += 60_000;
     await deliver(
       body,
-      client.webhooks.generateTestHeaderString({
+      Stripe.webhooks.generateTestHeaderString({
         payload: body,
         secret,
         timestamp: Math.floor(Date.now() / 1000) - 3600,
@@ -119,11 +118,7 @@ describe('Stripe webhook responses', () => {
   });
 
   test('refuses delivery when the signing secret is not configured', async () => {
-    jest
-      .mocked(getEnvVariable)
-      .mockImplementation((key: string) =>
-        key === 'STRIPE_WEBHOOK_SECRET' ? '' : 'local_fixture'
-      );
+    configuredWebhookSecret = '';
     const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
 
     const response = await deliver();
@@ -158,7 +153,7 @@ describe('Stripe webhook responses', () => {
 
   test('retains unexpected diagnostics', async () => {
     const error = new Error('local verification failure');
-    jest.spyOn(client.webhooks, 'constructEvent').mockImplementationOnce(() => {
+    jest.spyOn(Stripe.webhooks, 'constructEvent').mockImplementationOnce(() => {
       throw error;
     });
     const response = await deliver();

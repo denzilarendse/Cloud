@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import jwt from 'jsonwebtoken';
+import { installServerSecretRead } from '@kilocode/web-shared/lib/server-secret';
 
 describe('impact advocate', () => {
   const originalEnv = {
@@ -15,6 +16,7 @@ describe('impact advocate', () => {
   };
 
   afterEach(() => {
+    globalThis.__kilocodeServerSecretRead = undefined;
     jest.restoreAllMocks();
     process.env.IMPACT_ADVOCATE_ACCOUNT_SID = originalEnv.IMPACT_ADVOCATE_ACCOUNT_SID;
     process.env.IMPACT_ADVOCATE_AUTH_TOKEN = originalEnv.IMPACT_ADVOCATE_AUTH_TOKEN;
@@ -82,11 +84,11 @@ describe('impact advocate', () => {
       issueImpactAdvocateVerifiedAccessToken,
     } = await import('@/lib/impact/advocate');
 
-    expect(isImpactAdvocateConfigured()).toBe(false);
+    expect(await isImpactAdvocateConfigured()).toBe(false);
     expect(getImpactAdvocateProgramId()).toBeNull();
     expect(getImpactAdvocateWidgetId()).toBeNull();
     expect(
-      issueImpactAdvocateVerifiedAccessToken(
+      await issueImpactAdvocateVerifiedAccessToken(
         { id: 'user_123', google_user_email: 'referrer@example.com' },
         new Date('2026-04-23T12:00:00.000Z')
       )
@@ -107,10 +109,10 @@ describe('impact advocate', () => {
     } = await import('@/lib/impact/advocate');
 
     for (const scope of [{ product: 'kiloclaw' as const }, { programKey: 'kiloclaw' as const }]) {
-      expect(isImpactAdvocateConfigured(scope)).toBe(false);
+      expect(await isImpactAdvocateConfigured(scope)).toBe(false);
       expect(getImpactAdvocateWidgetId(scope)).toBeNull();
       expect(
-        issueImpactAdvocateVerifiedAccessToken(
+        await issueImpactAdvocateVerifiedAccessToken(
           { id: 'user_123', google_user_email: 'referrer@example.com' },
           new Date('2026-04-23T12:00:00.000Z'),
           scope
@@ -136,7 +138,7 @@ describe('impact advocate', () => {
     expect(getImpactAdvocateProgramId(scope)).toBe('52766');
     expect(getImpactAdvocateWidgetId(scope)).toBe('p/52766/w/referrerWidget');
 
-    const token = issueImpactAdvocateVerifiedAccessToken(
+    const token = await issueImpactAdvocateVerifiedAccessToken(
       { id: 'user_123', google_user_email: 'referrer@example.com' },
       new Date('2026-04-23T12:00:00.000Z'),
       scope
@@ -158,7 +160,7 @@ describe('impact advocate', () => {
     process.env.IMPACT_ADVOCATE_KILO_PASS_WIDGET_ID = 'p/52766/w/referrerWidget';
     jest.resetModules();
     let advocate = await import('@/lib/impact/advocate');
-    expect(advocate.isImpactAdvocateConfigured(scope)).toBe(false);
+    expect(await advocate.isImpactAdvocateConfigured(scope)).toBe(false);
     expect(advocate.getImpactAdvocateProgramId(scope)).toBeNull();
     expect(advocate.getImpactAdvocateWidgetId(scope)).toBeNull();
 
@@ -166,7 +168,7 @@ describe('impact advocate', () => {
     process.env.IMPACT_ADVOCATE_KILO_PASS_WIDGET_ID = 'p/51699/w/referrerWidget';
     jest.resetModules();
     advocate = await import('@/lib/impact/advocate');
-    expect(advocate.isImpactAdvocateConfigured(scope)).toBe(false);
+    expect(await advocate.isImpactAdvocateConfigured(scope)).toBe(false);
     expect(advocate.getImpactAdvocateProgramId(scope)).toBeNull();
     expect(advocate.getImpactAdvocateWidgetId(scope)).toBeNull();
   });
@@ -189,7 +191,7 @@ describe('impact advocate', () => {
       user: { id: 'user_123', google_user_email: 'referee@example.com' },
       referralCookieValue: 'opaque-cookie-value',
     });
-    issueImpactAdvocateVerifiedAccessToken(
+    await issueImpactAdvocateVerifiedAccessToken(
       { id: 'user_456', google_user_email: 'referrer@example.com' },
       new Date('2026-04-23T12:00:00.000Z')
     );
@@ -217,7 +219,7 @@ describe('impact advocate', () => {
     const { getImpactAdvocateWidgetId, issueImpactAdvocateVerifiedAccessToken } =
       await import('@/lib/impact/advocate');
 
-    const token = issueImpactAdvocateVerifiedAccessToken(
+    const token = await issueImpactAdvocateVerifiedAccessToken(
       { id: 'user_123', google_user_email: 'referrer@example.com' },
       new Date('2026-04-23T12:00:00.000Z')
     );
@@ -240,6 +242,43 @@ describe('impact advocate', () => {
       },
       exp: Math.floor(new Date('2026-04-23T12:00:00.000Z').getTime() / 1000) + 60 * 60,
     });
+  });
+
+  it('reads the account SID and token only per request, as optional secrets', async () => {
+    process.env.IMPACT_ADVOCATE_KILO_PASS_PROGRAM_ID = '52766';
+    process.env.IMPACT_ADVOCATE_TENANT_ALIAS = 'tenant-alias';
+    process.env.IMPACT_ADVOCATE_KILO_PASS_WIDGET_ID = 'p/52766/w/referrerWidget';
+    const read = jest.fn(async (name: string, _optional: boolean) =>
+      name === 'IMPACT_ADVOCATE_AUTH_TOKEN' ? '' : 'installed-sid'
+    );
+    installServerSecretRead(read);
+
+    const { getImpactAdvocateWidgetId, isImpactAdvocateConfigured } =
+      await import('@/lib/impact/advocate');
+    expect(getImpactAdvocateWidgetId()).toBe('p/52766/w/referrerWidget');
+    expect(read).not.toHaveBeenCalled();
+
+    await expect(isImpactAdvocateConfigured()).resolves.toBe(false);
+    expect(read).toHaveBeenCalledWith('IMPACT_ADVOCATE_ACCOUNT_SID', true);
+    expect(read).toHaveBeenCalledWith('IMPACT_ADVOCATE_AUTH_TOKEN', true);
+  });
+
+  it('fails closed when the installed secret read rejects', async () => {
+    process.env.IMPACT_ADVOCATE_KILO_PASS_PROGRAM_ID = '52766';
+    process.env.IMPACT_ADVOCATE_TENANT_ALIAS = 'tenant-alias';
+    process.env.IMPACT_ADVOCATE_KILO_PASS_WIDGET_ID = 'p/52766/w/referrerWidget';
+    installServerSecretRead(async () => {
+      throw new Error('STS unavailable');
+    });
+
+    const { issueImpactAdvocateVerifiedAccessToken } = await import('@/lib/impact/advocate');
+
+    await expect(
+      issueImpactAdvocateVerifiedAccessToken(
+        { id: 'user_123', google_user_email: 'referrer@example.com' },
+        new Date('2026-04-23T12:00:00.000Z')
+      )
+    ).rejects.toThrow('STS unavailable');
   });
 
   it('looks up account rewards with account and user filters', async () => {

@@ -20,10 +20,10 @@ export type ExaUsageFallbackOutcome =
     };
 
 /**
- * Whether a failed direct write can still reach durable storage through the queue. Callers use
- * this to reserve invocation time only for a publication that can actually happen.
+ * Whether to reserve invocation time for the queue if the direct write fails. A credential whose
+ * availability is still unknown may recover in time, so it does not rule out the fallback.
  */
-export function isExaUsageQueueFallbackAvailable(): boolean {
+export async function isExaUsageQueueFallbackAvailable(): Promise<boolean> {
   return isExaUsagePublicationConfigured();
 }
 

@@ -1,4 +1,5 @@
-import { MISTRAL_API_KEY } from '@kilocode/web-shared/lib/config.server';
+import { readOptionalServerSecret } from '@kilocode/web-shared/lib/server-secret';
+import { untilAborted } from '@kilocode/web-shared/lib/until-aborted';
 import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
 import z from 'zod';
@@ -36,14 +37,16 @@ import {
 } from '@kilocode/web-shared/lib/ai-gateway/supported-fim-models';
 import {
   emitApiMetricsForResponse,
-  emitGatewayApiMetrics,
+  emitApiMetrics,
 } from '@kilocode/web-shared/lib/ai-gateway/o11y/api-metrics.server';
 import {
   bareIpLiteral,
   bouncerDecideTier,
+  BOUNCER_DECIDE_TIMEOUT_MS,
   rawClientIp,
 } from '@kilocode/web-shared/lib/bouncer/inference';
 import { signedInBouncerRequest } from '@kilocode/web-shared/lib/bouncer/request';
+import { withRequestId } from '@kilocode/web-shared/lib/ai-gateway/request-id';
 import {
   fetchUpstream,
   UPSTREAM_DURATION_BUDGET_MS,
@@ -75,6 +78,19 @@ function resolveFimUpstreamUrl(usingCodestralByok: boolean): string {
   return usingCodestralByok ? MISTRAL_CODESTRAL_FIM_URL : MISTRAL_LA_PLATEFORME_FIM_URL;
 }
 
+function cancelledBeforeAdmission(vercelRequestId: string | null) {
+  const error = withRequestId('The client disconnected before admission.', vercelRequestId);
+  return NextResponse.json(
+    {
+      error,
+      message: error,
+      error_type: ProxyErrorType.client_disconnect,
+      ...(vercelRequestId && { vercel_request_id: vercelRequestId }),
+    },
+    { status: 499 }
+  );
+}
+
 const FIMRequestBody = z.object({
   //ref: https://docs.mistral.ai/api/endpoint/fim#operation-fim_completion_v1_fim_completions_post
   model: z.string(),
@@ -87,6 +103,10 @@ const FIMRequestBody = z.object({
 });
 
 export async function handleFimCompletionsRequest(request: NextRequest) {
+  const { signal } = request;
+  const vercelRequestId = extractHeaderAndLimitLength(request, 'x-vercel-id');
+  if (signal.aborted) return cancelledBeforeAdmission(vercelRequestId);
+
   const requestStartedAt = performance.now();
   const requestStartedAtMs = Date.now();
   const requesBodyTextPromise = request.text();
@@ -211,7 +231,22 @@ export async function handleFimCompletionsRequest(request: NextRequest) {
   // (https://openrouter.ai/docs/guides/privacy/provider-logging). A new supported model must
   // carry the same classification.
 
-  const apiKey = userByokEntry?.decryptedAPIKey ?? (MISTRAL_API_KEY || null);
+  if (signal.aborted) return cancelledBeforeAdmission(vercelRequestId);
+
+  let apiKey = userByokEntry?.decryptedAPIKey;
+  if (apiKey == null) {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(BOUNCER_DECIDE_TIMEOUT_MS)]);
+    try {
+      deadline.throwIfAborted();
+      apiKey = await untilAborted(readOptionalServerSecret('MISTRAL_API_KEY'), deadline);
+      deadline.throwIfAborted();
+    } catch (error) {
+      if (!deadline.aborted || error !== deadline.reason) throw error;
+      return signal.aborted && deadline.reason === signal.reason
+        ? cancelledBeforeAdmission(vercelRequestId)
+        : temporarilyUnavailableResponse();
+    }
+  }
   const upstreamUrl = resolveFimUpstreamUrl(userByokEntry?.providerId === 'codestral');
 
   if (!apiKey) {
@@ -224,13 +259,9 @@ export async function handleFimCompletionsRequest(request: NextRequest) {
     );
   }
 
-  // The one decide for this request, awaited before the upstream call within its 500 ms budget.
-  // Only an enforced verdict rejects; every other outcome sends the request.
-  const bouncerVerdictPromise = bouncer.decide({
-    tier: bouncerDecideTier(organizationId, plan, balance),
-    payer,
-  });
-  const bouncerVerdict = await bouncerVerdictPromise;
+  const account = { tier: bouncerDecideTier(organizationId, plan, balance), payer };
+  if (signal.aborted) return cancelledBeforeAdmission(vercelRequestId);
+  const bouncerVerdict = await bouncer.decide(account);
   const bouncerRejection = bouncer.apply(bouncerVerdict, usageContext.bouncer);
   if (bouncerRejection) return bouncerRejection;
 
@@ -257,8 +288,8 @@ export async function handleFimCompletionsRequest(request: NextRequest) {
     path: '',
     method: 'POST',
     body: bodyForUpstream,
-    signal: request.signal,
-    vercelRequestId: extractHeaderAndLimitLength(request, 'x-vercel-id'),
+    signal,
+    vercelRequestId,
     durationBudgetMs: UPSTREAM_DURATION_BUDGET_MS,
   });
   const ttfbMs = Math.max(0, Math.round(performance.now() - requestStartedAt));
@@ -282,13 +313,13 @@ export async function handleFimCompletionsRequest(request: NextRequest) {
 
   if (upstream.type === 'error') {
     fimRequestSpan.end();
-    emitGatewayApiMetrics({ ...metricsParams, completeRequestMs: ttfbMs });
+    emitApiMetrics({ ...metricsParams, completeRequestMs: ttfbMs });
     return upstream.response;
   }
   const proxyRes = upstream.response;
 
   if (!proxyRes.body) {
-    emitGatewayApiMetrics({ ...metricsParams, completeRequestMs: ttfbMs });
+    emitApiMetrics({ ...metricsParams, completeRequestMs: ttfbMs });
     return NextResponse.json(
       {
         error: 'No body returned from upstream',

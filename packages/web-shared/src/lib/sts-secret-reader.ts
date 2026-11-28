@@ -1,42 +1,61 @@
 import 'server-only';
-import { INTERNAL_API_SECRET } from '@kilocode/web-shared/lib/config.server';
+import { getEnvVariable } from '@kilocode/web-shared/lib/dotenvx';
 import {
-  installInternalApiSecretRead,
-  type InternalApiSecretRead,
-} from '@kilocode/web-shared/lib/internal-api-secret';
+  installServerSecretRead,
+  serverSecretReadInstalled,
+  type ServerSecretRead,
+} from '@kilocode/web-shared/lib/server-secret';
+import {
+  projectReadsSecret,
+  type ServerSecretName,
+  type ServerSecretProject,
+} from '@kilocode/web-shared/lib/server-secret-names';
 import {
   markStsTransportLoadFailure,
   reportStsSecretReadFailure,
+  StsSecretReadConfigError,
+  StsSecretReadError,
   stsSecretReadFailureReason,
+  type StsSecretReadFailureReason,
 } from '@kilocode/web-shared/lib/sts-secret-read-failure';
 import type { StsSecretReader } from '@kilocode/web-shared/lib/sts-secret-transport';
 
 /**
- * `SECRETS_SOURCE` selects where a Vercel deployment of the web app or the AI gateway reads
- * `INTERNAL_API_SECRET` (design 4.4): `env`, the default, reads its environment variable; `sts`
- * reads the STS bundle of the workload its Vercel identity maps to (`web` or `ai-gateway`) and
- * never falls back to the environment. Any other value refuses every read.
+ * `SECRETS_SOURCE` selects where a Vercel deployment of the web app or the AI gateway reads every
+ * secret of `server-secret-names.ts` (design 4.4): `env`, the default, reads its environment
+ * value; `sts` reads the STS bundle of the workload its Vercel identity maps to (`web` or
+ * `ai-gateway`) and never falls back to the environment. Any other value refuses every read.
+ * D67: the four Vercel database URLs (`POSTGRES_URL`, `POSTGRES_REPLICA_US_URL`,
+ * `POSTGRES_REPLICA_EU_URL`, `POSTGRES_REPLICA_EU_URL_2`) are runtime names like any other and are
+ * read from that same bundle on first pool use. E7 pooler logins stay outside STS: Workers and
+ * Hyperdrive keep their separate `/db-switch/<workload>` path (M8, unchanged).
  *
  * This module stays light: it imports no STS, OIDC or Runtime Cache code. The transport
  * (`sts-secret-transport.ts`) is loaded on the first read under `sts` only.
  */
-export type InternalApiSecretSource = 'env' | 'sts';
+export type SecretsSource = 'env' | 'sts';
 
-export function internalApiSecretSource(value: string | undefined): InternalApiSecretSource {
+const INVALID_SECRETS_SOURCE = 'SECRETS_SOURCE must be either "env" or "sts"';
+
+function parseSecretsSource(value: string | undefined): SecretsSource | undefined {
   const source = value ?? 'env';
-  if (source === 'env' || source === 'sts') return source;
-  throw new Error('SECRETS_SOURCE must be either "env" or "sts"');
+  return source === 'env' || source === 'sts' ? source : undefined;
+}
+
+export function secretsSource(value: string | undefined): SecretsSource {
+  const source = parseSecretsSource(value);
+  if (source === undefined) throw new StsSecretReadConfigError(INVALID_SECRETS_SOURCE);
+  return source;
 }
 
 /**
- * Whether this process reads the internal API secret from STS: only an app process whose read
+ * Whether this process reads its secrets from STS: only an app process whose read
  * `instrumentation.ts` installed. A script or test that installed nothing keeps its environment.
+ * A module that builds a client at load (the database pools) asks this to choose between its
+ * environment value and a client that reads STS on first use.
  */
-export function internalApiSecretFromSts(): boolean {
-  return (
-    globalThis.__kilocodeInternalApiSecretRead !== undefined &&
-    internalApiSecretSource(process.env.SECRETS_SOURCE) === 'sts'
-  );
+export function serverSecretsFromSts(): boolean {
+  return serverSecretReadInstalled() && secretsSource(process.env.SECRETS_SOURCE) === 'sts';
 }
 
 /**
@@ -79,44 +98,67 @@ async function withinTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise
   }
 }
 
+function failSelectedStsRead(reason: StsSecretReadFailureReason): never {
+  reportStsSecretReadFailure(reason);
+  throw new StsSecretReadError(reason);
+}
+
 /**
- * The complete read: the selected source on every call, failures included. Only a read that is
- * not on `env` can report: a failed selector or STS read emits the bounded failure signal
- * (`sts-secret-read-failure.ts`) and rethrows the same error, so each caller keeps its answer.
+ * The complete read: the selected source on every call, failures included. On `sts` a name outside
+ * the project's own list is refused before any STS request, and an STS `missing` answers `''` only
+ * to an optional read. Only a read that is not on `env` can report: a failed selector or STS read
+ * emits the bounded failure signal and rejects without carrying transport diagnostics to callers.
  */
-export function createSelectedInternalApiSecretRead(options: {
+export function createSelectedSecretRead(options: {
+  project: ServerSecretProject;
   source: () => string | undefined;
-  env: () => string;
+  env: (name: ServerSecretName) => string;
   readSts: StsSecretReader;
-}): InternalApiSecretRead {
-  return async () => {
-    let source: InternalApiSecretSource;
+}): ServerSecretRead {
+  return async (name, optional) => {
+    let source: SecretsSource | undefined;
     try {
-      source = internalApiSecretSource(options.source());
-    } catch (error) {
+      source = parseSecretsSource(options.source());
+    } catch {
+      failSelectedStsRead('config');
+    }
+    if (source === undefined) {
       reportStsSecretReadFailure('config');
-      throw error;
+      throw new StsSecretReadConfigError(INVALID_SECRETS_SOURCE);
     }
-    if (source === 'env') return options.env();
+    if (source === 'env') return options.env(name);
+    if (!projectReadsSecret(options.project, name)) failSelectedStsRead('config');
     try {
-      return await options.readSts('INTERNAL_API_SECRET');
+      const value = await options.readSts(name);
+      // Required webhook verifiers must not construct an HMAC with a blank bundle value.
+      if (
+        optional ||
+        (name !== 'SLACK_SIGNING_SECRET' && name !== 'LINEAR_WEBHOOK_SECRET') ||
+        value.trim() !== ''
+      ) {
+        return value;
+      }
     } catch (error) {
-      reportStsSecretReadFailure(stsSecretReadFailureReason(error));
-      throw error;
+      const reason = stsSecretReadFailureReason(error);
+      if (optional && reason === 'missing') return '';
+      failSelectedStsRead(reason);
     }
+    failSelectedStsRead('config');
   };
 }
 
 /**
- * Installs the selected read for `readInternalApiSecret`; called once from the `instrumentation.ts`
- * of `apps/web` and `apps/ai-gateway`, which Next.js awaits before any route handler. Installing
- * builds and loads nothing.
+ * Installs the selected read for `readServerSecret`; called once from the `instrumentation.ts` of
+ * `apps/web` (`web`) and `apps/ai-gateway` (`ai-gateway`), which Next.js awaits before any route
+ * handler. Installing builds and loads nothing; every name shares one lazily loaded transport and
+ * its bundle cache, so a warm read is one in-memory lookup.
  */
-export function installSelectedInternalApiSecretRead(): void {
-  installInternalApiSecretRead(
-    createSelectedInternalApiSecretRead({
+export function installSelectedSecretRead(project: ServerSecretProject): void {
+  installServerSecretRead(
+    createSelectedSecretRead({
+      project,
       source: () => process.env.SECRETS_SOURCE,
-      env: () => INTERNAL_API_SECRET,
+      env: getEnvVariable,
       readSts: lazyStsSecretReader(async () => {
         // Loaded on the first STS read only, so a deployment on `env` never loads the transport.
         const { createVercelStsSecretReader } =

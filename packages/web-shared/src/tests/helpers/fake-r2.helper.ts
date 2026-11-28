@@ -1,11 +1,11 @@
 import { GetObjectCommand, NoSuchKey, PutObjectCommand } from '@aws-sdk/client-s3';
 
-type R2Credentials = { accessKeyId: string; secretAccessKey: string };
+import type { R2Credentials } from '@kilocode/web-shared/lib/r2/create-client';
 
 /** In-memory stand-in for an R2 client that supports string-bodied puts and gets. */
 export function createFakeR2Client() {
   const objects = new Map<string, string>();
-  return {
+  const fake = {
     objects,
     credentials: null as R2Credentials | null,
     async send(command: unknown) {
@@ -27,6 +27,7 @@ export function createFakeR2Client() {
       throw new Error('Unsupported fake R2 command');
     },
   };
+  return fake;
 }
 
 export type FakeR2Client = ReturnType<typeof createFakeR2Client>;

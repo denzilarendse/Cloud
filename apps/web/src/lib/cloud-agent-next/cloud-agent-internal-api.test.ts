@@ -1,32 +1,47 @@
-import { afterEach, describe, expect, it } from '@jest/globals';
-
-// These mocks must use the global `jest` (not the one imported from
-// `@jest/globals`): the transform hoists `jest.mock` above the imports only
-// when it resolves to the global, and the module under test reads both values
-// at load time.
-jest.mock('@kilocode/web-shared/lib/dotenvx', () => ({
-  getEnvVariable: () => 'http://cloud-agent-next',
-}));
-
-jest.mock('@kilocode/web-shared/lib/config.server', () => ({
-  INTERNAL_API_SECRET: 'test-secret',
-}));
-
-// The jest setup file loads these shared modules before this test file runs, and
-// a later `jest.mock` does not replace an already-loaded instance. Drop the
-// registry so the module under test reads the mocked values.
-jest.resetModules();
-
-import { installInternalApiSecretRead } from '@kilocode/web-shared/lib/internal-api-secret';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from '@jest/globals';
+import { installServerSecretRead } from '@kilocode/web-shared/lib/server-secret';
 import { ServiceFetchTimeoutError } from '../bounded-service-fetch';
-import {
-  cleanupVercelSnapshotBuild,
-  closeCloudAgentOrgStreams,
-  getVercelComputeEnrollment,
-  getVercelComputeEnrollmentForUser,
-  getVercelRuntimeIdentity,
-  readCloudAgentWidgetApprovalKey,
-} from './cloud-agent-internal-api';
+import type * as CloudAgentInternalApi from './cloud-agent-internal-api';
+
+const originalServiceUrl = process.env.CLOUD_AGENT_NEXT_API_URL;
+
+let cleanupVercelSnapshotBuild: typeof CloudAgentInternalApi.cleanupVercelSnapshotBuild;
+let closeCloudAgentOrgStreams: typeof CloudAgentInternalApi.closeCloudAgentOrgStreams;
+let getVercelComputeEnrollment: typeof CloudAgentInternalApi.getVercelComputeEnrollment;
+let getVercelComputeEnrollmentForUser: typeof CloudAgentInternalApi.getVercelComputeEnrollmentForUser;
+let getVercelRuntimeIdentity: typeof CloudAgentInternalApi.getVercelRuntimeIdentity;
+let readCloudAgentWidgetApprovalKey: typeof CloudAgentInternalApi.readCloudAgentWidgetApprovalKey;
+
+beforeAll(async () => {
+  // The client reads its service URL once, when it loads, so set it before the import.
+  process.env.CLOUD_AGENT_NEXT_API_URL = 'http://cloud-agent-next';
+  ({
+    cleanupVercelSnapshotBuild,
+    closeCloudAgentOrgStreams,
+    getVercelComputeEnrollment,
+    getVercelComputeEnrollmentForUser,
+    getVercelRuntimeIdentity,
+    readCloudAgentWidgetApprovalKey,
+  } = await import('./cloud-agent-internal-api'));
+});
+
+afterAll(() => {
+  if (originalServiceUrl === undefined) delete process.env.CLOUD_AGENT_NEXT_API_URL;
+  else process.env.CLOUD_AGENT_NEXT_API_URL = originalServiceUrl;
+});
+
+// Every request reads the internal API key through the shared reader; tests that need another
+// answer install their own.
+beforeEach(() => {
+  installServerSecretRead(async name => {
+    if (name !== 'INTERNAL_API_SECRET') throw new Error(`unexpected secret read: ${name}`);
+    return 'test-secret';
+  });
+});
+
+afterEach(() => {
+  globalThis.__kilocodeServerSecretRead = undefined;
+});
 
 describe('closeCloudAgentOrgStreams', () => {
   const originalFetch = global.fetch;
@@ -214,12 +229,12 @@ describe('readCloudAgentWidgetApprovalKey', () => {
 
   describe('with the web app read installed', () => {
     afterEach(() => {
-      globalThis.__kilocodeInternalApiSecretRead = undefined;
+      globalThis.__kilocodeServerSecretRead = undefined;
     });
 
     it('sends the installed secret under the same deadline', async () => {
       const fetchMock = respond(new Response(JSON.stringify({ approvalKey: 'b'.repeat(64) })));
-      installInternalApiSecretRead(async () => 'sts-delivered-secret');
+      installServerSecretRead(async () => 'sts-delivered-secret');
 
       await readCloudAgentWidgetApprovalKey(input);
 
@@ -232,7 +247,7 @@ describe('readCloudAgentWidgetApprovalKey', () => {
     it('lets the caller abort end a pending secret read and never sends afterwards', async () => {
       const fetchMock = respond(new Response(JSON.stringify({ approvalKey: 'b'.repeat(64) })));
       const secret = Promise.withResolvers<string>();
-      installInternalApiSecretRead(() => secret.promise);
+      installServerSecretRead(() => secret.promise);
       const caller = new AbortController();
       const callerReason = new Error('request went away');
 
@@ -249,7 +264,7 @@ describe('readCloudAgentWidgetApprovalKey', () => {
 
     it('ends a secret read that outlasts the widget budget without a request', async () => {
       const fetchMock = respond(new Response(JSON.stringify({ approvalKey: 'b'.repeat(64) })));
-      installInternalApiSecretRead(() => new Promise<string>(() => undefined));
+      installServerSecretRead(() => new Promise<string>(() => undefined));
 
       const error = await readCloudAgentWidgetApprovalKey(input).catch((cause: unknown) => cause);
 

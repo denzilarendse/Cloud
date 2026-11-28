@@ -1,14 +1,6 @@
 import { NextRequest } from 'next/server';
 
 const mockCaptureException = jest.fn();
-let mockHealthSecret = 'test-monitor-secret';
-
-jest.mock('@kilocode/web-shared/lib/config.server', () => ({
-  ...jest.requireActual('@kilocode/web-shared/lib/config.server'),
-  get CODE_REVIEW_HEALTH_SECRET() {
-    return mockHealthSecret;
-  },
-}));
 
 jest.mock('@sentry/nextjs', () => ({
   captureException: (...args: unknown[]) => mockCaptureException(...args),
@@ -47,7 +39,7 @@ describe('GET /api/code-reviews/up', () => {
   beforeEach(async () => {
     await db.delete(cloud_agent_code_reviews).where(sql`true`);
     mockCaptureException.mockReset();
-    mockHealthSecret = 'test-monitor-secret';
+    process.env.CODE_REVIEW_HEALTH_SECRET = 'test-monitor-secret';
     clock += 61_000;
     jest.spyOn(Date, 'now').mockImplementation(() => clock);
   });
@@ -117,7 +109,7 @@ describe('GET /api/code-reviews/up', () => {
   });
 
   it('requires monitor configuration', async () => {
-    mockHealthSecret = '';
+    process.env.CODE_REVIEW_HEALTH_SECRET = '';
     const transactionSpy = jest.spyOn(db, 'transaction');
     const response = await GET(makeRequest());
 
@@ -166,13 +158,20 @@ describe('GET /api/code-reviews/up', () => {
   it('shares an active evaluation', async () => {
     const transaction = db.transaction.bind(db);
     const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    const bothDetectorsEntered = Promise.withResolvers<void>();
     const transactionSpy = jest.spyOn(db, 'transaction').mockImplementation(async callback => {
+      if (transactionSpy.mock.calls.length === 2) bothDetectorsEntered.resolve();
       await gate;
       return transaction(callback);
     });
     const first = GET(makeRequest());
     const second = GET(makeRequest());
     try {
+      // Each request reads the monitor secret before it evaluates. Once the first request's two
+      // detector transactions have entered, let the second request resume while the gate is
+      // still closed: it must join that evaluation rather than start its own.
+      await bothDetectorsEntered.promise;
+      await new Promise(resolve => setImmediate(resolve));
       expect(transactionSpy).toHaveBeenCalledTimes(2);
     } finally {
       release();

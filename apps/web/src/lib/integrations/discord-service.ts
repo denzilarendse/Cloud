@@ -13,16 +13,18 @@ import {
   withInstallationServerLock,
   withWorkspaceInstallationLock,
 } from '@/lib/integrations/oauth/workspace-installation-lock';
-import {
-  DISCORD_CLIENT_ID,
-  DISCORD_CLIENT_SECRET,
-  DISCORD_BOT_TOKEN,
-} from '@kilocode/web-shared/lib/config.server';
+import { DISCORD_CLIENT_ID } from '@kilocode/web-shared/lib/config.server';
+import { readOptionalServerSecret, readServerSecret } from '@kilocode/web-shared/lib/server-secret';
+import { untilAborted } from '@kilocode/web-shared/lib/until-aborted';
 import { getDefaultAllowedModel } from '@/lib/slack-bot/model-allow-list';
 import { DEFAULT_BOT_MODEL } from '@/lib/bot/constants';
 import { resolveOrganizationBotModel } from '@/lib/bot/organization-model';
 import { isOrganizationModelUpdateAllowed } from '@kilocode/web-shared/lib/organizations/group-policies/model-access/model-access.server';
-import { buildDiscordApiUrl, parseDiscordSnowflake } from '@/lib/discord-bot/discord-id';
+import {
+  buildDiscordApiUrl,
+  isDiscordSnowflake,
+  parseDiscordSnowflake,
+} from '@/lib/discord-bot/discord-id';
 
 // Discord OAuth2 scopes for the bot integration
 // 'bot' scope is needed for the bot to join servers
@@ -62,11 +64,11 @@ export class DiscordGuildRebindNotAllowedError extends Error {
   }
 }
 
-/** How long a single bot-removal request may take before it counts as failed. */
+/** How long a single bot-removal operation (token read and request) may take. */
 const DISCORD_BOT_REMOVAL_TIMEOUT_MS = 10_000;
 
 /**
- * Budget for the release's removal request, the external call in its locked
+ * Budget for the release's token read and removal request in its locked
  * section. The section runs at most two lookups at
  * `INSTALLATION_SERVER_LOCK_STATEMENT_TIMEOUT_MS` each, so its worst case is
  * `2 statements x 1s + 2s removal = 4s < 5s wait`.
@@ -74,7 +76,7 @@ const DISCORD_BOT_REMOVAL_TIMEOUT_MS = 10_000;
 export const DISCORD_RELEASE_REMOVAL_TIMEOUT_MS = 2_000;
 
 /**
- * Budget for the disconnect's removal request, the external call in its locked
+ * Budget for the disconnect's token read and removal request in its locked
  * section. That section runs at most three statements (row read, ownership
  * check, delete) at `INSTALLATION_SERVER_LOCK_STATEMENT_TIMEOUT_MS` each, so its
  * worst case is `3 statements x 1s + 1.5s removal = 4.5s < 5s wait`. Another
@@ -172,7 +174,8 @@ export function getDiscordOAuthUrl(state: string): string {
  * Exchange OAuth code for access token
  */
 export async function exchangeDiscordCode(code: string): Promise<DiscordOAuth2Response> {
-  if (!DISCORD_CLIENT_ID || !DISCORD_CLIENT_SECRET) {
+  const clientSecret = await readServerSecret('DISCORD_CLIENT_SECRET');
+  if (!DISCORD_CLIENT_ID || !clientSecret) {
     throw new Error('Discord OAuth credentials are not configured');
   }
 
@@ -183,7 +186,7 @@ export async function exchangeDiscordCode(code: string): Promise<DiscordOAuth2Re
     },
     body: new URLSearchParams({
       client_id: DISCORD_CLIENT_ID,
-      client_secret: DISCORD_CLIENT_SECRET,
+      client_secret: clientSecret,
       grant_type: 'authorization_code',
       code,
       redirect_uri: DISCORD_REDIRECT_URI,
@@ -496,6 +499,14 @@ export async function upsertDiscordInstallation(
   return { integration: created, previousGuildId: null };
 }
 
+function assertDiscordBotBudget(signal: AbortSignal, deadline: number): void {
+  signal.throwIfAborted();
+  // A pending promise may resume before the event loop delivers an overdue timer.
+  if (performance.now() >= deadline) {
+    throw new Error('Discord bot request deadline exceeded');
+  }
+}
+
 /**
  * Remove the bot from a server through the Discord API.
  *
@@ -506,36 +517,34 @@ export async function upsertDiscordInstallation(
  * not act on that guild, so it is reported as `unavailable` for the support step,
  * because repeating the same request cannot change it.
  *
- * `timeoutMs` bounds the request. A caller inside the installation lock passes a
- * value below that lock's wait; without one the full default applies.
+ * `timeoutMs` bounds both the token read and the request. A caller inside the
+ * installation lock passes a value below that lock's wait.
  */
 export async function removeBotFromGuild(
   guildId: string | null,
   timeoutMs = DISCORD_BOT_REMOVAL_TIMEOUT_MS
 ): Promise<DiscordBotRemoval> {
-  if (!DISCORD_BOT_TOKEN) {
-    return { status: 'unavailable', reason: 'not_configured' };
-  }
-
-  if (!guildId) {
-    return { status: 'unavailable', reason: 'invalid_guild_id' };
-  }
-
-  let validatedGuildId: string;
   try {
-    validatedGuildId = parseDiscordSnowflake(guildId, 'guild ID');
-  } catch {
-    return { status: 'unavailable', reason: 'invalid_guild_id' };
-  }
+    const deadline = performance.now() + timeoutMs;
+    const signal = AbortSignal.timeout(timeoutMs);
+    assertDiscordBotBudget(signal, deadline);
+    const botToken = await untilAborted(readOptionalServerSecret('DISCORD_BOT_TOKEN'), signal);
+    assertDiscordBotBudget(signal, deadline);
+    if (!botToken) {
+      return { status: 'unavailable', reason: 'not_configured' };
+    }
+    if (!guildId || !isDiscordSnowflake(guildId)) {
+      return { status: 'unavailable', reason: 'invalid_guild_id' };
+    }
 
-  try {
-    const response = await fetch(buildDiscordApiUrl(['users', '@me', 'guilds', validatedGuildId]), {
+    const response = await fetch(buildDiscordApiUrl(['users', '@me', 'guilds', guildId]), {
       method: 'DELETE',
       headers: {
-        Authorization: `Bot ${DISCORD_BOT_TOKEN}`,
+        Authorization: `Bot ${botToken}`,
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
+    assertDiscordBotBudget(signal, deadline);
 
     if (response.ok) {
       return { status: 'left' };
@@ -585,7 +594,7 @@ export type DiscordBotPresence =
       reason: 'not_configured' | 'rejected_token' | 'network' | 'response_error';
     };
 
-/** How long the connect's presence probe may take before it counts as unreachable. */
+/** How long the connect's presence probe may take, including the token read. */
 const DISCORD_GUILD_PROBE_TIMEOUT_MS = 5_000;
 
 /**
@@ -596,36 +605,35 @@ const DISCORD_GUILD_PROBE_TIMEOUT_MS = 5_000;
  * and 404 both answer `absent`. A 401 means Discord rejects the token itself, and
  * every other answer, including a throw, leaves the question open.
  *
- * `timeoutMs` bounds the request. The connect path sits in the request path with
- * this probe both before and after the connection write, so a slow answer is
- * reported as unreachable rather than held.
+ * `timeoutMs` bounds both the token read and the request. The connect path uses
+ * this probe both before and after the connection write, so either step timing
+ * out is reported as unreachable.
  */
 export async function probeBotInGuild(
   guildId: string,
   timeoutMs = DISCORD_GUILD_PROBE_TIMEOUT_MS
 ): Promise<DiscordBotPresence> {
-  if (!DISCORD_BOT_TOKEN) {
-    return { status: 'unreachable', reason: 'not_configured' };
-  }
-
-  let validatedGuildId: string;
   try {
-    validatedGuildId = parseDiscordSnowflake(guildId, 'guild ID');
-  } catch {
-    // A value that is not a snowflake names no Discord server, so the bot is not
-    // in it. That is the honest answer, and it is the actionable one: a row that
-    // records an impossible server is exactly the dead connection this probe
-    // exists to find.
-    return { status: 'absent' };
-  }
+    const deadline = performance.now() + timeoutMs;
+    const signal = AbortSignal.timeout(timeoutMs);
+    assertDiscordBotBudget(signal, deadline);
+    const botToken = await untilAborted(readOptionalServerSecret('DISCORD_BOT_TOKEN'), signal);
+    assertDiscordBotBudget(signal, deadline);
+    if (!botToken) {
+      return { status: 'unreachable', reason: 'not_configured' };
+    }
+    if (!isDiscordSnowflake(guildId)) {
+      // A malformed ID cannot name a server, so the bot cannot be in it.
+      return { status: 'absent' };
+    }
 
-  try {
-    const response = await fetch(buildDiscordApiUrl(['guilds', validatedGuildId]), {
+    const response = await fetch(buildDiscordApiUrl(['guilds', guildId]), {
       headers: {
-        Authorization: `Bot ${DISCORD_BOT_TOKEN}`,
+        Authorization: `Bot ${botToken}`,
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
+    assertDiscordBotBudget(signal, deadline);
 
     if (response.ok) {
       return { status: 'present' };
@@ -1009,7 +1017,8 @@ export async function testConnection(owner: Owner): Promise<{ success: boolean; 
     return { success: false, error: 'No Discord installation found' };
   }
 
-  if (!DISCORD_BOT_TOKEN) {
+  const botToken = await readOptionalServerSecret('DISCORD_BOT_TOKEN');
+  if (!botToken) {
     return { success: false, error: 'DISCORD_BOT_TOKEN is not configured' };
   }
 
@@ -1029,7 +1038,7 @@ export async function testConnection(owner: Owner): Promise<{ success: boolean; 
     // Verify the bot can access this guild
     const response = await fetch(buildDiscordApiUrl(['guilds', validatedGuildId]), {
       headers: {
-        Authorization: `Bot ${DISCORD_BOT_TOKEN}`,
+        Authorization: `Bot ${botToken}`,
       },
     });
 
@@ -1124,7 +1133,8 @@ export async function postDiscordMessage(
   content: string,
   options?: { messageReference?: { message_id: string } }
 ): Promise<{ ok: boolean; messageId?: string; error?: string }> {
-  if (!DISCORD_BOT_TOKEN) {
+  const botToken = await readOptionalServerSecret('DISCORD_BOT_TOKEN');
+  if (!botToken) {
     return { ok: false, error: 'DISCORD_BOT_TOKEN is not configured' };
   }
 
@@ -1156,7 +1166,7 @@ export async function postDiscordMessage(
     const response = await fetch(buildDiscordApiUrl(['channels', validatedChannelId, 'messages']), {
       method: 'POST',
       headers: {
-        Authorization: `Bot ${DISCORD_BOT_TOKEN}`,
+        Authorization: `Bot ${botToken}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
@@ -1184,7 +1194,8 @@ export async function addDiscordReaction(
   messageId: string,
   emoji: string
 ): Promise<{ ok: boolean; error?: string }> {
-  if (!DISCORD_BOT_TOKEN) {
+  const botToken = await readOptionalServerSecret('DISCORD_BOT_TOKEN');
+  if (!botToken) {
     return { ok: false, error: 'DISCORD_BOT_TOKEN is not configured' };
   }
 
@@ -1210,7 +1221,7 @@ export async function addDiscordReaction(
       ]),
       {
         method: 'PUT',
-        headers: { Authorization: `Bot ${DISCORD_BOT_TOKEN}` },
+        headers: { Authorization: `Bot ${botToken}` },
       }
     );
 
@@ -1235,7 +1246,8 @@ export async function removeDiscordReaction(
   messageId: string,
   emoji: string
 ): Promise<{ ok: boolean; error?: string }> {
-  if (!DISCORD_BOT_TOKEN) {
+  const botToken = await readOptionalServerSecret('DISCORD_BOT_TOKEN');
+  if (!botToken) {
     return { ok: false, error: 'DISCORD_BOT_TOKEN is not configured' };
   }
 
@@ -1261,7 +1273,7 @@ export async function removeDiscordReaction(
       ]),
       {
         method: 'DELETE',
-        headers: { Authorization: `Bot ${DISCORD_BOT_TOKEN}` },
+        headers: { Authorization: `Bot ${botToken}` },
       }
     );
 
