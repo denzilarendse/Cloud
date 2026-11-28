@@ -4,6 +4,8 @@ import {
   type BundleRequest,
   type BundleResult,
   type BundleSecret,
+  type BundleSetting,
+  type SettingName,
 } from '@kilocode/sts-contracts';
 import { DurableObject } from 'cloudflare:workers';
 import { eq, lt, sql } from 'drizzle-orm';
@@ -13,7 +15,8 @@ import { z } from 'zod';
 import migrations from '../../drizzle.bundle/migrations';
 import { bundleDeliveredEvent } from '../audit/events';
 import { AuditLog } from '../audit/log';
-import { computeBundleEtag } from '../bundle/etag';
+import { computeBundleEtag, servedSettingsMaterial, storedSettingsMaterial } from '../bundle/etag';
+import { servedSettings } from '../bundle/resolve';
 import {
   AUDIT_RETRY_AFTER_SECONDS,
   DELIVERY_COUNTER_RETENTION_MS,
@@ -53,13 +56,22 @@ const BundleKeysSchema = z.strictObject({
   etagKey: z.string().min(1),
 });
 
+type ServedSettings = Partial<Record<SettingName, BundleSetting>>;
+
 /**
  * What a read serves: the stored bundle, or, when the stored copy was built under another policy,
  * that copy cut down to the current grants with its ETag and missing list recomputed.
  */
 type ServedBundle =
   | { kind: 'stored'; row: BundleRow }
-  | { kind: 'narrowed'; row: BundleRow; etag: string; secrets: BundleSecrets; missing: string[] };
+  | {
+      kind: 'narrowed';
+      row: BundleRow;
+      etag: string;
+      secrets: BundleSecrets;
+      missing: string[];
+      settings: ServedSettings;
+    };
 
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : 'unknown';
@@ -106,7 +118,8 @@ export class BundleDO extends DurableObject<Env> {
     run: GithubRun | null = null
   ): Promise<BundleResult> {
     const target = BundleTargetSchema.parse({ workload, environment });
-    const ifNoneMatch = BundleRequestSchema.parse(request).ifNoneMatch;
+    const parsedRequest = BundleRequestSchema.parse(request);
+    const ifNoneMatch = parsedRequest.ifNoneMatch;
     // RPC hands over whatever the caller sent; the broker sends a verified token's run, so
     // anything else is a bug, refused before it can reach the delivery row.
     const parsedRun = GithubRunSchema.nullable().safeParse(run);
@@ -158,7 +171,27 @@ export class BundleDO extends DurableObject<Env> {
         retryAfterSeconds: MANAGER_RETRY_AFTER_SECONDS,
       };
     }
-    const etag = served.kind === 'stored' ? served.row.etag : served.etag;
+    const includeSettings = parsedRequest.settings === true && policy.settings.length > 0;
+    let settings: ServedSettings | null = null;
+    let etag = served.kind === 'stored' ? row.etag : served.etag;
+    if (includeSettings) {
+      if (served.kind === 'stored') {
+        const decoded = this.#servedSettings(row, policy.settings, true);
+        settings = decoded.served;
+        // A 304 must not renew a formerly valid setting after its stored entry becomes unreadable.
+        if (!decoded.confirmed) {
+          etag = await computeBundleEtag(
+            (await this.#bundleKeys()).etagKey,
+            `unconfirmed-settings:${row.etag}`,
+            {},
+            [],
+            servedSettingsMaterial(settings)
+          );
+        }
+      } else {
+        settings = served.settings;
+      }
+    }
     // A copy whose pushes keep failing is stale even though no failed read marked it.
     const stale = row.stale || Date.now() - Date.parse(row.fetchedAt) > STALE_AFTER_MS;
     if (ifNoneMatch === etag) {
@@ -188,6 +221,15 @@ export class BundleDO extends DurableObject<Env> {
             version: secret.version,
           })),
           missing,
+          ...(settings === null
+            ? {}
+            : {
+                settings: Object.entries(settings).flatMap(([name, setting]) =>
+                  setting === undefined
+                    ? []
+                    : [`${name}:${setting.state === 'delivered' ? setting.version : 'unavailable'}`]
+                ),
+              }),
           run: parsedRun.data,
         })
       );
@@ -217,6 +259,7 @@ export class BundleDO extends DurableObject<Env> {
       fetchedAt: row.fetchedAt,
       secrets: delivered,
       missing,
+      ...(settings === null ? {} : { settings }),
     };
   }
 
@@ -317,13 +360,26 @@ export class BundleDO extends DurableObject<Env> {
       if (secret === undefined) missing.push(name);
       else secrets[name] = secret;
     }
+    const settings =
+      policy.settings.length > 0 ? this.#servedSettings(row, policy.settings, false).served : {};
     const etag = await computeBundleEtag(
       (await this.#bundleKeys()).etagKey,
       policyHash,
       secrets,
-      missing
+      missing,
+      policy.settings.length > 0 ? servedSettingsMaterial(settings) : undefined
     );
-    return { kind: 'narrowed', row, etag, secrets, missing };
+    return { kind: 'narrowed', row, etag, secrets, missing, settings };
+  }
+
+  #servedSettings(row: BundleRow, listed: readonly SettingName[], samePolicy: boolean) {
+    const decoded = servedSettings(row.settings, row.etag, listed, samePolicy);
+    if (decoded.corrupt) {
+      console.error('sts: stored bundle settings could not be read in full', {
+        workload: row.workload,
+      });
+    }
+    return decoded;
   }
 
   #readBundle(): BundleRow | null {
@@ -336,17 +392,22 @@ export class BundleDO extends DurableObject<Env> {
       keys.etagKey,
       bundle.policyHash,
       bundle.secrets,
-      bundle.missing
+      bundle.missing,
+      bundle.settings === undefined ? undefined : storedSettingsMaterial(bundle.settings)
     );
+    // Written whenever the policy lists settings, even none held, so a read can tell a setting the
+    // manager does not hold (absent) from settings never confirmed for this row (unavailable).
+    const settings =
+      bundle.settings === undefined ? null : JSON.stringify({ etag, values: bundle.settings });
     const existing = this.#readBundle();
     if (existing !== null && existing.etag === etag) {
       this.#db
         .update(schema.bundle)
-        .set({ fetchedAt: bundle.fetchedAt, stale: bundle.stale })
+        .set({ fetchedAt: bundle.fetchedAt, stale: bundle.stale, settings })
         .where(eq(schema.bundle.id, 1))
         .run();
       return {
-        row: { ...existing, fetchedAt: bundle.fetchedAt, stale: bundle.stale },
+        row: { ...existing, fetchedAt: bundle.fetchedAt, stale: bundle.stale, settings },
         changed: false,
       };
     }
@@ -363,6 +424,7 @@ export class BundleDO extends DurableObject<Env> {
       missing: bundle.missing,
       iv: sealed.iv,
       ciphertext: sealed.ciphertext,
+      settings,
     };
     this.#db
       .insert(schema.bundle)
@@ -379,6 +441,7 @@ export class BundleDO extends DurableObject<Env> {
           missing: values.missing,
           iv: values.iv,
           ciphertext: values.ciphertext,
+          settings: values.settings,
         },
       })
       .run();

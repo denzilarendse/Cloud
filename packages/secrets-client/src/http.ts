@@ -9,7 +9,7 @@ import {
 } from '@kilocode/sts-contracts';
 import { z } from 'zod';
 import { FIRST_LOAD_DEADLINE_MS, createSecrets } from './client';
-import type { Secrets } from './types';
+import type { Secrets, SecretsOptions } from './types';
 
 /**
  * One HTTP request may outlive the attempt that sent it: a fill of an empty bundle object can
@@ -26,7 +26,7 @@ export type HttpSecretsOptions = {
   /** Returns the caller's identity token for one request, for example a GitHub OIDC token. */
   getIdentityToken: () => string | Promise<string>;
   fetch?: typeof fetch;
-};
+} & SecretsOptions;
 
 /**
  * Reads the bundle over `POST /v1/bundle` for runtimes outside the Cloudflare account. A token
@@ -54,7 +54,7 @@ export function createHttpSecrets(options: HttpSecretsOptions): Secrets {
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     return bundleResultFor(response, request);
-  });
+  }, options);
 }
 
 async function bundleResultFor(response: Response, request: BundleRequest): Promise<BundleResult> {
@@ -65,7 +65,7 @@ async function bundleResultFor(response: Response, request: BundleRequest): Prom
       status: 'not_modified',
       etag,
       stale: staleHeader(response.headers.get(STS_STALE_HEADER)),
-      fetchedAt: fetchedAtHeader(response.headers.get(STS_FETCHED_AT_HEADER)),
+      fetchedAt: fetchedAtHeader(response.headers.get(STS_FETCHED_AT_HEADER), request.settings),
     };
   }
 
@@ -90,9 +90,12 @@ function staleHeader(value: string | null): boolean {
   }
 }
 
-/** Without the header the 304 is labelled with the time this client received it. */
-function fetchedAtHeader(value: string | null): string {
-  if (value === null) return new Date().toISOString();
+/** Only clients of the pre-settings protocol can infer freshness from a bare 304. */
+function fetchedAtHeader(value: string | null, settingsRequested?: true): string {
+  if (value === null) {
+    if (settingsRequested) throw new Error(`STS answered 304 without ${STS_FETCHED_AT_HEADER}`);
+    return new Date().toISOString();
+  }
   const parsed = FetchedAtSchema.safeParse(value);
   if (!parsed.success) {
     throw new Error(`STS answered 304 with an invalid ${STS_FETCHED_AT_HEADER} header`);

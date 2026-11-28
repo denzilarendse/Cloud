@@ -1,19 +1,27 @@
 import { withDORetry } from '@kilocode/worker-utils';
-import { WorkloadNameSchema } from '@kilocode/sts-contracts';
+import { WorkloadNameSchema, type AuditEvent } from '@kilocode/sts-contracts';
 import { DurableObject } from 'cloudflare:workers';
 import { eq } from 'drizzle-orm';
 import { drizzle, type DrizzleSqliteDODatabase } from 'drizzle-orm/durable-sqlite';
 import { migrate } from 'drizzle-orm/durable-sqlite/migrator';
 import { z } from 'zod';
 import migrations from '../../drizzle.refresher/migrations';
-import { managerReferenceRefusedEvent, policyChangedEvent } from '../audit/events';
+import {
+  managerReferenceRefusedEvent,
+  policyChangedEvent,
+  settingChangedEvent,
+  settingRefusedEvent,
+} from '../audit/events';
 import { AuditLog } from '../audit/log';
 import {
   acceptFolderRead,
   FolderCopySchema,
   resolveWorkloadSecrets,
+  resolveWorkloadSettings,
+  settingChanges,
   type FolderCopy,
   type RefusedReference,
+  type SettingChange,
 } from '../bundle/resolve';
 import {
   BACKOFF_BASE_MS,
@@ -305,14 +313,44 @@ export class RefresherDO extends DurableObject<Env> {
         continue;
       }
       const sealed = await sealJson(key, outcome.copy);
-      this.#db
-        .insert(schema.managerFolder)
-        .values({ folder, etag: outcome.etag, fetchedAt: startedAt, ...sealed })
-        .onConflictDoUpdate({
-          target: schema.managerFolder.folder,
-          set: { etag: outcome.etag, fetchedAt: startedAt, ...sealed },
-        })
-        .run();
+      try {
+        const events =
+          folder === '/workloads'
+            ? this.#settingEvents(
+                settingChanges(
+                  this.#policies
+                    .forEnvironment(this.#config.environment)
+                    .filter(policy => bundleFolder(policy).root === '/workloads'),
+                  stored.get(folder)?.copy ?? null,
+                  outcome.copy
+                )
+              )
+            : [];
+        // The snapshot and its setting events commit together: if the events cannot be stored, the
+        // snapshot and ETag stay as they were, no newer setting is pushed, and the next read finds
+        // the same change and audits it then.
+        await this.#audit.appendWith(this.#stream, events, () => {
+          this.#db
+            .insert(schema.managerFolder)
+            .values({ folder, etag: outcome.etag, fetchedAt: startedAt, ...sealed })
+            .onConflictDoUpdate({
+              target: schema.managerFolder.folder,
+              set: { etag: outcome.etag, fetchedAt: startedAt, ...sealed },
+            })
+            .run();
+        });
+      } catch (error) {
+        console.error('sts: folder snapshot and its setting events not stored; the read failed', {
+          environment: this.#config.environment,
+          folder,
+          reason: errorName(error),
+        });
+        return this.#failedRead(startedAt, {
+          status: 'unreachable',
+          detail: 'folder snapshot and setting events not stored',
+          retryAfterMs: null,
+        });
+      }
       if (outcome.hidden > 0) {
         console.warn('sts: manager hid secret values from the STS identity', {
           environment: this.#config.environment,
@@ -413,6 +451,41 @@ export class RefresherDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * One event per settings change or refused entry version, built at the folder read that first
+   * sees it (design 8.3) and stored with that read's snapshot; a bundle read never emits one. No
+   * event or log line carries a refused value.
+   */
+  #settingEvents(changes: SettingChange[]): AuditEvent[] {
+    const environment = this.#config.environment;
+    return changes.map(change => {
+      if (change.kind === 'changed') {
+        return settingChangedEvent({
+          environment,
+          workload: change.workload,
+          name: change.name,
+          old: change.old,
+          new: change.new,
+          version: change.version,
+        });
+      }
+      console.error('sts: manager setting refused', {
+        environment,
+        workload: change.workload,
+        name: change.name,
+        version: change.version,
+        reason: change.reason,
+      });
+      return settingRefusedEvent({
+        environment,
+        workload: change.workload,
+        name: change.name,
+        version: change.version,
+        reason: change.reason,
+      });
+    });
+  }
+
   #recordFailure(startedAt: number, detail: string, retryAfterMs: number | null): void {
     const failures = this.#state(startedAt).failures + 1;
     const delay = backoffDelayMs(failures, retryAfterMs);
@@ -499,6 +572,10 @@ export class RefresherDO extends DurableObject<Env> {
       own.copy,
       view.shared
     );
+    const settings =
+      policy.settings.length > 0
+        ? resolveWorkloadSettings(policy.workload, policy.settings, own.copy)
+        : null;
     return {
       workload: policy.workload,
       secrets,
@@ -506,6 +583,9 @@ export class RefresherDO extends DurableObject<Env> {
       fetchedAt: new Date(own.fetchedAt).toISOString(),
       policyHash: await this.#policies.workloadHash(this.#config.environment, policy.workload),
       stale: stale || own.stale,
+      // Absent for a policy without settings, so a bundle object of the release before settings
+      // accepts the push.
+      ...(settings === null ? {} : { settings }),
     };
   }
 

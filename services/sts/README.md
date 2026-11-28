@@ -48,8 +48,9 @@ Worker.
   append refuses the read. An event too large to travel in a queue message on its own is refused at
   append time, so the read fails closed and the relay never has to skip a row.
 - The ETag is an HMAC-SHA256, under a second key that only the bundle object holds, over the
-  workload's policy hash and every secret's manager id, version and value. A value replaced under
-  the same version (a delete and recreate in Infisical) therefore reaches the workload.
+  workload's policy hash, every secret's manager id, version and value, and every delivered
+  setting's name, manager id, version and value. A value replaced under the same version (a delete
+  and recreate in Infisical) therefore reaches the workload, and so does a settings-only change.
 - A bundle whose `fetchedAt` is more than 8 minutes old (two refresh intervals) is served marked
   stale, whatever its flag says, so a copy whose pushes keep failing is never served as fresh.
 - A copy built under an older policy (for example during a manager outage right after a deploy) is
@@ -304,6 +305,108 @@ isolates of the new version rebuild at once. A verifier fetches a new set on an 
 most once per 5 minutes. So a verifier that spent its refresh on such an old copy can refuse
 tokens under the fresh key for up to about 10 minutes (5 minutes isolate cache plus 5 minutes
 unknown-kid limit). Leave the kid in the list; a later cleanup may remove it once no ring holds it.
+
+## Settings (switches)
+
+Every STS-related switch (decision M340) is a non-secret setting in Infisical at
+`/workloads/<workload>/settings/<NAME>`, delivered in the workload's bundle, so a switch or its
+rollback is an Infisical write that reaches the workload in minutes, with no deploy. The registry
+is `packages/sts-contracts/src/settings.ts`: one name means one meaning in every runtime.
+
+- **Policy.** A workload's policy lists the settings it reads, `settings: [NAME, ...]` (default
+  `[]`), at the top level or in `environmentGrants.<environment>.settings`. Loading refuses a name
+  outside the registry, a duplicate, and any setting on a `github-oidc` policy (a `/ci` bundle has
+  none). A registration lists none (`settings: []` at most). A policy without settings keeps its
+  snapshot entry, policy hash and workload hash, and `policy.changed` reports `addedSettings` and
+  `removedSettings`.
+- **No new Infisical call.** The refresher's recursive `/workloads` read already returns the
+  settings folders. A settings entry is never a secret: secrets resolve from `/workloads/<workload>`
+  and `/shared` only.
+- **Validation.** A setting is delivered only when its name is registered, the workload's policy
+  lists it, and its value is one of the name's values. Settings entries are validated raw: the
+  secret-reference rule (keep the last good value) applies to secrets only, so a reference-shaped
+  setting is refused like any other invalid value. Every refused entry is audited once per entry
+  version as `ai.kilo.sts.setting.refused` (`reason` `unknown_name`, `not_in_policy` or
+  `invalid_value`); the value is never recorded or logged. A listed setting with an invalid value
+  is answered `unavailable`, never left out, so its readers refuse rather than fall back; an
+  unregistered or unlisted name is left out. The rest of the bundle is served.
+- **Wire order.** A client asks with `settings: true` in the bundle request. STS adds `settings` to
+  an `ok` answer only when the request asks and the workload's policy lists at least one setting;
+  otherwise the field is absent, never an empty map. Each listed setting STS holds an entry for is
+  `{ state: 'delivered', value, version }` or `{ state: 'unavailable' }`; a listed setting the
+  manager does not hold is left out (absent). A client on the strict schema of the release before
+  settings never asks, so it never sees the field.
+- **Storage.** The bundle object keeps settings in their own plain column (`bundle.settings`,
+  JSON `{ etag, values }`, a refused entry stored without its value) beside the unchanged sealed
+  row, written whenever the policy lists settings, even none held. Each listed entry is read on its
+  own, so an entry a newer registry wrote (after a rollback) never hides the others; a known entry
+  this build cannot read or accept is `unavailable`. Without a column for the row's own `etag` (a
+  release before settings rewrote the row, or the column is unreadable), every listed setting is
+  `unavailable`: the row's settings were never confirmed. A push carries `settings` only for a
+  policy that lists one, so a bundle object of the release before settings accepts every push of a
+  release that lists none.
+- **Audit.** The refresher appends one `ai.kilo.sts.setting.changed` event (`workload`, `name`,
+  `old`, `new`, `version`) per effective change, at the folder read that first sees it, on its
+  `sts:<environment>:refresher` stream: `old` and `new` are each a delivered value, `refused` (the
+  readers now refuse; never the invalid value) or `absent` (the manager holds no entry, or the
+  policy does not list it). A new version of a delivered setting is a change too. Infisical's API
+  names no actor, so the actor is `sts:<environment>`; Infisical's own audit log holds the person.
+  The folder snapshot and ETag are stored in the same storage transaction as that read's setting
+  events: if the events cannot be stored, neither is, the read fails (bundles keep their copies,
+  marked stale, so no newer setting is pushed), and the next read finds and audits the change. A
+  `304` or an unchanged entry never audits again. `bundle.delivered` lists `settings:
+  ['NAME:version' | 'NAME:unavailable', ...]` for an answer that carries settings. A bundle read
+  never emits a setting event, and a `304` writes no audit row. A policy change that starts or
+  stops delivering a setting already in Infisical changes no folder, so it is recorded by
+  `policy.changed` (`addedSettings`, `removedSettings`), not by a setting event.
+- **Speed.** A client that asks for settings revalidates every 90 seconds (others keep 240). With
+  the Infisical webhook (at most one refresh per 30 seconds per environment), a change reaches a
+  workload in about 2.5 minutes; without it, the 4-minute refresh cadence plus 90 seconds.
+- **Readers.** A reader calls `readSwitch` (`@kilocode/worker-utils/read-switch` in a Worker, with
+  `createWorkerSecrets(env.STS, { settings: true })`; `@kilocode/web-shared/lib/sts-switch` on
+  Vercel), never the setting directly:
+  - delivered: its value;
+  - absent (the bundle loaded and holds no such setting): the switch's own variable, read exactly as
+    its parser read it before settings existed (an invalid value: the parser's fixed answer, or
+    `SwitchUnavailableError` with reason `invalid_env` where the parser sent or admitted nothing),
+    else the registry default;
+  - unavailable (no bundle after the first-load window, a bundle older than 24 hours, a denial, a
+    setting STS withholds, a value this build's registry does not know, or, for a bundle that
+    carries settings, a manager copy (`fetchedAt`) 24 hours old or more, however many stale `304`
+    answers renewed the secrets cache): the variable for a source; for a sender or receiver,
+    `SwitchUnavailableError` with reason `unavailable`, which the caller answers as a
+    retryable failure (a 503, or a failed outbound call), so a delivered `sts` or `sts-only` never
+    silently returns to a shared secret.
+  - Each fallback logs one `switch_fallback` line per isolate, setting and state.
+- **Rollback floor.** The request schema is strict: an STS build older than settings refuses a
+  request that sends `settings: true` (`400 invalid_request`, or a refused RPC). The client then
+  reads unavailable, keeps its held bundle, and never drops the field. So once any reader sends
+  it, the release that added settings is the floor for STS rollbacks: roll forward instead.
+
+| Setting | Values | Default | Kind | Unavailable | Invalid variable |
+|---|---|---|---|---|---|
+| `SECRETS_SOURCE` (Workers) | `secrets-store`, `sts` | `secrets-store` | source | env | refuse (empty too) |
+| `VERCEL_SECRETS_SOURCE` (variable `SECRETS_SOURCE`) | `env`, `sts` | `env` | source | env | refuse (empty too) |
+| `SECRETS_COMPARE_ENABLED` | `false`, `true` | `false` | source | env | `false` |
+| `SESSION_INGEST_SENDER_AUTH`, `CODE_REVIEW_WORKER_SENDER_AUTH`, `O11Y_API_METRICS_SENDER_AUTH`, `O11Y_ALERTING_SENDER_AUTH`, `WEB_INTERNAL_SENDER_AUTH`, `SECURE_PROXY_SENDER_AUTH`, `GLANCEABLE_SNAPSHOT_SENDER_AUTH`, `BYOC_LOOKUP_SENDER_AUTH`, `PR_REFRESH_SENDER_AUTH`, `WEB_INTERNAL_AUTH` | `legacy`, `sts` | `legacy` | sender | refuse | refuse (empty is `legacy`) |
+| `USAGE_WRITER_AUTH`, `USAGE_PUBLISHER_AUTH` | `legacy`, `sts` | `legacy` | sender | refuse | refuse (empty too) |
+| `BOUNCER_CLIENT_AUTH` | `legacy`, `dual`, `sts` | `legacy` | sender | refuse | `legacy` |
+| `USAGE_RECORD_AUTH` | `legacy`, `dual`, `sts` | `legacy` | receiver | refuse | refuse |
+| `ADMIN_CREDENTIAL_ACCEPT`, `INTERNAL_CREDENTIAL_ACCEPT`, `KILO_AI_GATEWAY_SECURE_PROXY_CREDENTIAL_ACCEPT` | `disabled`, `legacy-only`, `legacy-and-sts`, `sts-only` | `legacy-only` | receiver | refuse | refuse |
+| `API_METRICS_CREDENTIAL_ACCEPT` | as above | unset or empty: `ADMIN_CREDENTIAL_ACCEPT` | receiver | refuse | refuse |
+| `STS_AUTH` (Bouncer, Kilo-Org/bouncer) | `legacy`, `shadow`, `dual`, `sts` | `legacy` | receiver | refuse | `legacy` |
+
+Not registered yet, each added with its reader PR: the senders not on `main` at this release
+(`NOTIFICATIONS_SENDER_AUTH`, `NOTIFICATIONS_LOW_BALANCE_SENDER_AUTH`,
+`SECURITY_AUTO_ANALYSIS_SENDER_AUTH`, `SECURITY_SYNC_SENDER_AUTH`, `SESSION_SYNC_SENDER_AUTH`,
+`MODEL_EVAL_INGEST_SENDER_AUTH`, `WEBHOOK_AGENT_INGEST_SENDER_AUTH`,
+`AUTO_ROUTING_DECIDE_SENDER_AUTH`, `GATEWAY_ROUTING_TABLES_SENDER_AUTH`,
+`AUTO_ROUTING_ADMIN_SENDER_AUTH`, `AUTO_ROUTING_BENCHMARK_ADMIN_SENDER_AUTH`,
+`WEB_ROUTING_TABLES_SENDER_AUTH`, `BENCHMARK_ROUTING_TABLES_SENDER_AUTH`) and
+`INTERNAL_ROUTES_CREDENTIAL_ACCEPT`; and the switches on `main` outside this inventory, such as
+usage-ingest's `USAGE_INGEST_PUBLISH_AUTH` and cloud-agent-next's per-route callback switches.
+UTS's `SECRETS_SOURCE` (`worker`, `secrets-store`, `sts`) is not registered: its values differ from
+the Workers' name, and UTS removes the switch instead (M342 rule 3).
 
 ## The refresher
 
