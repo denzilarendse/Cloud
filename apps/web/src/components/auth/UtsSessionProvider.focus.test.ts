@@ -1,0 +1,349 @@
+/**
+ * Mounts the real `UtsSessionProvider` under the real TanStack `QueryClientProvider` in a
+ * linkedom document, and drives the window-focus path TanStack itself subscribes.
+ *
+ * The behaviour under test comes from the pinned implementations, not from this harness:
+ * `@tanstack/query-core` 5.104.3 `FocusManager`'s default setup adds one `visibilitychange`
+ * listener to `window` (it adds no `focus` listener and nothing on `document`), and
+ * `QueryClient.mount()` — which `QueryClientProvider` calls from an effect — is what subscribes
+ * it. `QueryCache.onFocus` then asks each observer `shouldFetchOnWindowFocus`, whose stale gate is
+ * `Query.isStaleByTime(dataUpdatedAt, staleTime)`. `UtsSessionProvider` sets no `staleTime`, so
+ * the app's 60 s default is the gate: a focus before 60 s cannot fetch. `refetchOnWindowFocus` is
+ * unset, which the implementation treats as enabled (`value !== false`).
+ *
+ * Linkedom's `dispatchEvent` notifies listeners registered on the dispatch target only, so a
+ * synthetic `visibilitychange` dispatched at `document` never reaches the `window` listener; the
+ * second test therefore dispatches at `window`, where the pinned listener actually lives.
+ *
+ * A peer tab's sign-out reaches the provider as a `storage` event on `window`; the browser sets
+ * `storageArea` to `localStorage`, which linkedom lacks, so the synthetic event leaves it null.
+ */
+import { createRequire } from 'node:module';
+import { afterEach, describe, expect, jest, test } from '@jest/globals';
+import React, { act, createElement, useContext } from 'react';
+import { QueryClient, QueryClientProvider, focusManager } from '@tanstack/react-query';
+import { SessionContext } from 'next-auth/react';
+import type { Root } from 'react-dom/client';
+import { UtsSessionProvider } from './UtsSessionProvider';
+
+type LinkedomModule = {
+  parseHTML: (html: string) => { window: typeof globalThis; document: Document };
+};
+
+const requireFromHere = createRequire(__filename);
+const requireFromNext = createRequire(requireFromHere.resolve('next/package.json'));
+const { parseHTML } = requireFromNext('linkedom') as LinkedomModule;
+
+const DOM_GLOBALS = [
+  'window',
+  'document',
+  'HTMLElement',
+  'Element',
+  'Node',
+  'Event',
+  'React',
+  'IS_REACT_ACT_ENVIRONMENT',
+] as const;
+
+const START = new Date('2026-11-28T12:00:00.000Z');
+const SESSION_PATH = '/api/auth/uts/session';
+
+const priorSession = {
+  user: { id: 'u1', name: 'Person', email: 'person@example.com', image: null },
+  expires: '2026-12-27T00:00:00.000Z',
+  kiloUserId: 'u1',
+  isAdmin: false,
+  isNewUser: false,
+};
+
+function signedInAnswer(): Response {
+  return new Response(
+    JSON.stringify({ status: 'signed_in', family: 'uts', session: priorSession }),
+    { status: 200 }
+  );
+}
+
+function unavailableAnswer(): Response {
+  return new Response(JSON.stringify({ status: 'unavailable' }), { status: 503 });
+}
+
+function endedAnswer(): Response {
+  return new Response(JSON.stringify({ status: 'ended' }), { status: 401 });
+}
+
+/** NextAuth's own sign-out message, which the UTS sign-out writes too. */
+const PEER_SIGN_OUT = JSON.stringify({
+  event: 'session',
+  data: { trigger: 'signout' },
+  timestamp: 1764331200,
+});
+
+function SessionProbe() {
+  const session = useContext(SessionContext);
+  return createElement(
+    'p',
+    { 'data-testid': 'probe', 'data-status': session?.status ?? 'unset' },
+    session?.status === 'authenticated' ? (session.data?.user?.email ?? '') : 'no identity'
+  );
+}
+
+type TestDom = {
+  window: typeof globalThis;
+  document: Document;
+  container: HTMLElement;
+  restore: () => void;
+};
+
+function installDom(): TestDom {
+  const { window, document } = parseHTML('<html><body><div id="root"></div></body></html>');
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const saved = new Map<string, PropertyDescriptor | undefined>();
+  for (const name of DOM_GLOBALS) {
+    saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+  }
+  // TanStack's focus fallback reads `document.visibilityState`; linkedom has no
+  // Visibility API, so pin a visible document instead of relying on `undefined`.
+  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+  // React DOM reads this property to decide whether modern input events are available,
+  // so it is cleared before `react-dom/client` is loaded (see the linkedom test skill).
+  document.oninput = null;
+  Object.assign(globals, {
+    window,
+    document,
+    HTMLElement: window.HTMLElement,
+    Element: window.Element,
+    Node: window.Node,
+    Event: window.Event,
+    // The web Jest harness compiles TSX with SWC's classic runtime, so components
+    // (including UtsSessionProvider's JSX) resolve this global, as other tests do.
+    React,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  });
+  const container = document.getElementById('root');
+  if (!container) throw new Error('Missing test root');
+  return {
+    window,
+    document,
+    container,
+    restore: () => {
+      for (const [name, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else Reflect.deleteProperty(globals, name);
+      }
+    },
+  };
+}
+
+describe('UtsSessionProvider revalidation', () => {
+  let dom: TestDom | undefined;
+  let root: Root | undefined;
+  let client: QueryClient | undefined;
+  let mockFetch: jest.SpiedFunction<typeof fetch> | undefined;
+  let requested: string[] = [];
+
+  afterEach(async () => {
+    if (root) {
+      await act(async () => {
+        root?.unmount();
+      });
+    }
+    root = undefined;
+    client?.clear();
+    client = undefined;
+    focusManager.setFocused(undefined);
+    mockFetch?.mockRestore();
+    mockFetch = undefined;
+    jest.useRealTimers();
+    dom?.restore();
+    dom = undefined;
+  });
+
+  function answerInOrder(...answers: Array<() => Response>) {
+    requested = [];
+    mockFetch = jest.spyOn(globalThis, 'fetch');
+    mockFetch.mockImplementation(async input => {
+      requested.push(String(input));
+      const answer = answers[Math.min(requested.length, answers.length) - 1];
+      if (!answer) throw new Error('No stubbed answer');
+      return answer();
+    });
+  }
+
+  function probe() {
+    if (!dom) throw new Error('Install the DOM before reading the probe');
+    const node = dom.container.querySelector('[data-testid="probe"]');
+    if (!node) throw new Error('Probe is missing');
+    return { status: node.getAttribute('data-status') ?? '', text: node.textContent ?? '' };
+  }
+
+  /** Query notifications use `setTimeout(0)`, so flushing advances the fake clock by a few ms. */
+  async function settle(predicate: () => boolean, what: string) {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      if (predicate()) return;
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(5);
+      });
+    }
+    throw new Error(`Did not reach ${what}`);
+  }
+
+  async function mount() {
+    if (!dom) throw new Error('Install the DOM before mounting');
+    // A static import would evaluate `react-dom/client` before the linkedom globals above
+    // exist, so the DOM must be installed first and the module loaded here.
+    const { createRoot } = await import('react-dom/client');
+    const queryClient = new QueryClient({
+      // Same option as the app's client (apps/web/src/components/Providers.tsx):
+      // `staleTime: 60 * 1000`. `UtsSessionProvider` sets none of its own.
+      defaultOptions: { queries: { staleTime: 60 * 1000 } },
+    });
+    client = queryClient;
+    root = createRoot(dom.container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(UtsSessionProvider, null, createElement(SessionProbe))
+        )
+      );
+    });
+    await settle(() => probe().status === 'authenticated', 'the first session answer');
+  }
+
+  test('a focus inside 60 s does not fetch, and a focus after it keeps the identity on a 503', async () => {
+    jest.useFakeTimers({ now: START });
+    dom = installDom();
+    answerInOrder(signedInAnswer, unavailableAnswer);
+    await mount();
+
+    expect(probe()).toEqual({ status: 'authenticated', text: 'person@example.com' });
+    expect(requested).toEqual([SESSION_PATH]);
+    expect(dom.document.querySelector('[role="status"]')).toBeNull();
+
+    // Inside the app's 60 s freshness the stale gate rejects the focus before any fetch.
+    await act(async () => {
+      jest.advanceTimersByTime(30_000);
+    });
+    await act(async () => {
+      focusManager.setFocused(false);
+    });
+    await act(async () => {
+      focusManager.setFocused(true);
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(25);
+    });
+    expect(requested).toEqual([SESSION_PATH]);
+    expect(dom.document.querySelector('[role="status"]')).toBeNull();
+
+    // Past freshness the same real focus path fetches again, and the 503 keeps the identity.
+    await act(async () => {
+      jest.advanceTimersByTime(31_000);
+    });
+    await act(async () => {
+      focusManager.setFocused(false);
+    });
+    await act(async () => {
+      focusManager.setFocused(true);
+    });
+    await settle(() => requested.length === 2, 'the stale focus refetch');
+    await settle(
+      () => dom?.document.querySelector('[role="status"]') != null,
+      'the unavailable banner'
+    );
+
+    // Every request stayed on the session path: the provider never signs the page out itself.
+    expect(requested).toEqual([SESSION_PATH, SESSION_PATH]);
+    const banner = dom.document.querySelector('[role="status"]');
+    expect(banner?.textContent).toContain(
+      "We couldn't check your sign-in. Nothing was signed out."
+    );
+    expect(banner?.querySelector('button')?.textContent).toBe('Try again');
+    expect(probe()).toEqual({ status: 'authenticated', text: 'person@example.com' });
+  });
+
+  test('a real visibilitychange dispatched on window refetches once past freshness', async () => {
+    jest.useFakeTimers({ now: START });
+    dom = installDom();
+    answerInOrder(signedInAnswer, signedInAnswer);
+    await mount();
+
+    expect(requested).toEqual([SESSION_PATH]);
+    await act(async () => {
+      jest.advanceTimersByTime(61_000);
+    });
+    // Linkedom requires its own `Event` (its `dispatchEvent` assigns `eventPhase`, which the
+    // Node global `Event` rejects), and the pinned FocusManager listener is on `window`.
+    await act(async () => {
+      dom?.window.dispatchEvent(new dom.window.Event('visibilitychange'));
+    });
+    await settle(() => requested.length === 2, 'the visibilitychange refetch');
+
+    expect(requested).toEqual([SESSION_PATH, SESSION_PATH]);
+    expect(probe()).toEqual({ status: 'authenticated', text: 'person@example.com' });
+    expect(dom.document.querySelector('[role="status"]')).toBeNull();
+  });
+
+  function dispatchStorage(key: string | null, newValue: string | null) {
+    if (!dom) throw new Error('Install the DOM before dispatching');
+    const event = new dom.window.Event('storage');
+    Object.assign(event, { key, newValue, storageArea: null });
+    dom.window.dispatchEvent(event);
+  }
+
+  test("a peer tab's sign-out checks at once inside freshness and signs the page out", async () => {
+    jest.useFakeTimers({ now: START });
+    dom = installDom();
+    answerInOrder(signedInAnswer, endedAnswer);
+    await mount();
+
+    // One second in, the answer is fresh: neither focus nor a timer would check yet.
+    await act(async () => {
+      jest.advanceTimersByTime(1_000);
+    });
+    await act(async () => {
+      dispatchStorage('nextauth.message', PEER_SIGN_OUT);
+    });
+    await settle(() => probe().status === 'unauthenticated', 'the signed-out answer');
+
+    expect(requested).toEqual([SESSION_PATH, SESSION_PATH]);
+    expect(probe()).toEqual({ status: 'unauthenticated', text: 'no identity' });
+    expect(dom.document.querySelector('[role="status"]')).toBeNull();
+  });
+
+  test('other storage writes check nothing, and an unmounted provider stops listening', async () => {
+    jest.useFakeTimers({ now: START });
+    dom = installDom();
+    const added = jest.spyOn(dom.window, 'addEventListener');
+    const removed = jest.spyOn(dom.window, 'removeEventListener');
+    answerInOrder(signedInAnswer, signedInAnswer);
+    await mount();
+
+    await act(async () => {
+      dispatchStorage('nextauth.message', '{"event":"session","data":{"trigger":"getSession"}}');
+      dispatchStorage('kilo.other', PEER_SIGN_OUT);
+      dispatchStorage(null, null);
+      await jest.advanceTimersByTimeAsync(25);
+    });
+    expect(requested).toEqual([SESSION_PATH]);
+
+    const storageListeners = added.mock.calls
+      .filter(([type]) => type === 'storage')
+      .map(([, listener]) => listener);
+    expect(storageListeners.length).toBeGreaterThan(0);
+    await act(async () => {
+      root?.unmount();
+    });
+    root = undefined;
+    for (const listener of storageListeners) {
+      expect(removed).toHaveBeenCalledWith('storage', listener);
+    }
+
+    await act(async () => {
+      dispatchStorage('nextauth.message', PEER_SIGN_OUT);
+      await jest.advanceTimersByTimeAsync(25);
+    });
+    expect(requested).toEqual([SESSION_PATH]);
+  });
+});

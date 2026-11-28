@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { signOut } from 'next-auth/react';
+import { useBrowserSignOut } from '@/lib/auth/browser-sign-out';
 import { BlockedNotification } from '@/components/auth/BlockedNotification';
 import { INLINE_LINK_TOUCH_TARGET } from '@/components/auth/touch-targets';
 import { getProviderById } from '@/lib/auth/provider-metadata';
@@ -54,6 +54,8 @@ export function AuthErrorNotification({
   /** True inside the app shell, which renders no link out of itself. */
   shell?: boolean;
 }) {
+  const signOutBrowser = useBrowserSignOut();
+
   if (error === 'BLOCKED') return <BlockedNotification shell={shell} />;
 
   if (error === 'DIFFERENT-OAUTH')
@@ -130,6 +132,29 @@ export function AuthErrorNotification({
       </div>
     );
 
+  if (error === 'SIGN-OUT-REQUIRED')
+    return (
+      <div data-error-notification role="alert" aria-live="assertive" aria-atomic="true">
+        <ErrorNotificationBox title="Signed In to Another Account">
+          This browser is still signed in to another Kilo account, so the new sign-in did not
+          finish. To use a different account, sign out first, then sign in again.
+          {!shell && (
+            <>
+              {' '}
+              <button
+                type="button"
+                // Only this click ends the session; the notice itself never does.
+                onClick={() => void signOutBrowser({ callbackUrl: '/users/sign_in' })}
+                className={`underline hover:text-red-100 ${INLINE_LINK_TOUCH_TARGET}`}
+              >
+                Sign out
+              </button>
+            </>
+          )}
+        </ErrorNotificationBox>
+      </div>
+    );
+
   const signInMethodChangeTitle = signInMethodChangeErrorTitle(error);
   if (signInMethodChangeTitle)
     return (
@@ -144,7 +169,7 @@ export function AuthErrorNotification({
                 // A signed-in browser skips the sign-in page, so the old
                 // session ends first; the new sign-in returns to this page.
                 onClick={() =>
-                  void signOut({
+                  void signOutBrowser({
                     callbackUrl: `/users/sign_in?callbackPath=${encodeURIComponent(window.location.pathname)}`,
                   })
                 }
